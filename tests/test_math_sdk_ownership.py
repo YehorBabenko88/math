@@ -15,7 +15,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK_MODULES = ("market_compute_api", "market_profile_math", "history_statistics")
+SDK_MODULES = ("market_compute_api", "market_profile_math", "history_statistics",
+               "history_nonlinear", "history_stochastic", "history_timeseries")
 DISALLOWED_IMPORT_ROOTS = frozenset({
     "bybit", "grid", "terminan", "strattester", "meta_analyse",
     "psycopg", "sqlite3", "websockets", "requests", "httpx",
