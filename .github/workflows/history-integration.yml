@@ -41,7 +41,8 @@ jobs:
           GRID_REFERENCE: ${{ github.workspace }}/reference-grid
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: YehorBabenko88/meta_analyse
+          # Meta Analyse history lives in Terminan (meta/, git subtree) since the 2026-12-05 consolidation.
+          repository: YehorBabenko88/Terminan
           ref: f3c01a23fa5baaeeeb28eb8e9397e72b5ef4d5a1
           path: reference-meta
           persist-credentials: false
