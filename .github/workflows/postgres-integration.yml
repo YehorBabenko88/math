@@ -18,7 +18,7 @@ jobs:
       matrix:
         node: ['22', '24']
         postgres: ['16', '18']
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
       postgres:
@@ -76,7 +76,7 @@ jobs:
     name: Full CI coverage
     if: ${{ (always()) && github.head_ref != 'fix/walk-forward-forecast-guard' && github.ref != 'refs/heads/fix/walk-forward-forecast-guard' }}
     needs: [postgres-integration]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require every matrix cell to succeed

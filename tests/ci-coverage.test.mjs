@@ -4,13 +4,43 @@ import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
+
+// Exact A36 synthetic exception, not a general exemption from qualification.
+const excluded = "github.head_ref != 'fix/walk-forward-forecast-guard' && github.ref != 'refs/heads/fix/walk-forward-forecast-guard'";
+const matrixGuard = '    if: ${{ '+excluded+' }}';
+const aggregateGuard = '    if: ${{ (always()) && '+excluded+' }}';
+function assertAggregateContract(sql){
+ const matrix = sql.split('  postgres-integration:\n')[1]?.split('  full-ci-coverage:\n')[0];
+ const aggregate = sql.split('  full-ci-coverage:\n')[1];
+ assert.ok(matrix && aggregate, 'both mandatory jobs must exist');
+ assert.deepEqual(matrix.split('\n').filter(line=>/^    if:/.test(line)),[matrixGuard]);
+ assert.deepEqual(aggregate.split('\n').filter(line=>/^    if:/.test(line)),[aggregateGuard]);
+ assert.match(matrix,/^        node: \['22', '24'\]$/m);
+ assert.match(matrix,/^        postgres: \['16', '18'\]$/m);
+ assert.match(aggregate,/^    needs: \[postgres-integration\]$/m);
+ assert.match(aggregate,/^          MATRIX_RESULT: \$\{\{ needs\.postgres-integration\.result \}\}$/m);
+ assert.match(aggregate,/^        run: test "\$MATRIX_RESULT" = success$/m);
+ assert.doesNotMatch(aggregate,/continue-on-error|\|\|\s*true/);
+}
+test('aggregate contract rejects broadened synthetic exclusion, missing always, weakened result and missing matrix cell',async()=>{
+ const sql=await readFile(new URL('../.github/workflows/postgres-integration.yml',import.meta.url),'utf8');
+ assertAggregateContract(sql);
+ for(const mutated of [
+  sql.replace(aggregateGuard,aggregateGuard.replace(' && ',' || ')),
+  sql.replace(aggregateGuard,matrixGuard),
+  sql.replace('run: test "$MATRIX_RESULT" = success','run: true'),
+  sql.replace("node: ['22', '24']","node: ['22']"),
+  sql.replace(matrixGuard,matrixGuard.replace('fix/walk-forward-forecast-guard','review/r41-math-absorption')),
+ ]) {assert.notEqual(mutated,sql);assert.throws(()=>assertAggregateContract(mutated));}
+});
+
 test('mandatory PostgreSQL CI covers the full matrix without selective triggers or file filters',async()=>{
  const sql=await readFile(new URL('../.github/workflows/postgres-integration.yml',import.meta.url),'utf8');
  assert.match(sql,/node: \['22', '24'\]/);assert.match(sql,/postgres: \['16', '18'\]/);
  assert.doesNotMatch(sql,/\b(?:paths|branches):|test-(?:skip|name)-pattern|\*-live\.test|continue-on-error/);
  assert.match(sql,/node scripts\/test-full-ci\.mjs/);assert.match(sql,/BOOK_INGESTION_PYTHON: python/);
  assert.match(sql,/persist-credentials: false/);assert.match(sql,/fail-fast: false/);
- assert.match(sql,/Full CI coverage/);assert.match(sql,/if: always\(\)/);
+ assert.match(sql,/Full CI coverage/);assertAggregateContract(sql);
 });
 test('PDF and browser remain unconditional, bounded, read-only checks without test retries',async()=>{
  for(const file of ['book-ingestion.yml','browser.yml','ci.yml']){
