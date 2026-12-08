@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Iterable
-from market_math import MAX_ORDERFLOW_BATCH, orderflow_volume_metrics
+from market_math import MAX_ORDERFLOW_BATCH, orderflow_volume_metrics, _orderflow_decimal
 
 
 @dataclass(frozen=True)
@@ -58,4 +58,5 @@ def calculate(trades: Iterable[Trade], *, initial_delta: Decimal = Decimal(0)) -
     """Imbalance=(buy-sell)/(buy+sell); None when no classified volume exists."""
     if not isinstance(initial_delta, Decimal) or not initial_delta.is_finite():
         raise ValueError("initial_delta must be a finite Decimal")
+    _orderflow_decimal(initial_delta)
     return _calculate_records(_project_records(trades), initial_delta)
