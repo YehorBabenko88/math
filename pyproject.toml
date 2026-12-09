@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools==82.0.1", "wheel==0.46.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "math-sdk"
+version = "0.1.1.dev41"
+description = "Math numerical SDK (REVIEW candidate)"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["math_paper"]
+include-package-data = false
+py-modules = [
+  "financial_structure",
+  "full_operation_v16",
+  "funding_oracles",
+  "history_causal",
+  "history_graph_core",
+  "history_metric_core",
+  "history_nonlinear",
+  "history_pearson",
+  "history_spherical",
+  "history_statistics",
+  "history_stochastic",
+  "history_timeseries",
+  "history_topology",
+  "market_compute_api",
+  "market_math",
+  "market_math_crossing",
+  "market_math_wall_tracker",
+  "math_resource_budget",
+  "math_universe_diagnostics",
+  "math_universe_research_engine",
+  "math_universe_research_kernel",
+  "meta_admission_v18",
+  "numerical_sdk",
+  "orderflow_metrics",
+  "research_ml",
+  "structural_diagnostics",
+]
