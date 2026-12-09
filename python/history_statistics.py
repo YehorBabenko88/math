@@ -432,3 +432,26 @@ def permutation_drawdowns(values, *, runs=1000, seed=0):
         drawdown,_=_ordered_equity_summary(path)
         out.append(drawdown)
     return tuple(out)
+
+
+# Historical resampling vocabulary, delegated to the existing Math kernels.
+# Retain the donor DTO and default seed; do not retain its unbounded sampler.
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class BootstrapCI:
+    lower: float
+    mean: float
+    upper: float
+
+
+def bootstrap_expectancy(values, *, iterations=1000, seed=0, confidence=.95):
+    """Compatibility projection for already admitted literal observations."""
+    result = iid_observation_mean_bootstrap(
+        values, runs=iterations, seed=seed, confidence=confidence)
+    return BootstrapCI(result.lower, result.mean, result.upper)
+
+
+def monte_carlo_max_drawdowns(values, *, iterations=1000, seed=0):
+    """Compatibility name for the existing bounded permutation model."""
+    return permutation_drawdowns(values, runs=iterations, seed=seed)
