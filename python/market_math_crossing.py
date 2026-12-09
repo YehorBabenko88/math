@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
+from market_math import _positive_finite_decimal
 
 @dataclass(frozen=True)
 class CrossingObservation:
@@ -15,6 +16,13 @@ def crossed_prices(observation: CrossingObservation, level: Decimal) -> bool:
         return False
     if observation.source != "exchange_execution":
         return False
-    if observation.previous <= 0 or observation.current <= 0 or level <= 0:
+    # Geometric observation only: the source label is not authentication.
+    # Reuse the canonical Math positive finite Decimal domain. Invalid inputs
+    # cannot count as a crossing, regardless of the Decimal trap settings.
+    try:
+        previous = _positive_finite_decimal(observation.previous)
+        current = _positive_finite_decimal(observation.current)
+        level = _positive_finite_decimal(level)
+    except ValueError:
         return False
-    return min(observation.previous,observation.current) <= level <= max(observation.previous,observation.current)
+    return min(previous,current) <= level <= max(previous,current)
