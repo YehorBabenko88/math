@@ -2,6 +2,7 @@
 No issuer, physical allocator, retry registry or second budget is implemented.
 """
 from struct import Struct
+from asyncio import CancelledError
 from math_resource_budget import BudgetCounter, BudgetExceeded, MAX
 
 LIVE_CAP=16_777_216
@@ -28,9 +29,12 @@ def admit(counter, *, bootstrap, source, attempt, owner_context,
     bounded payload. No caller-supplied verifier or self-issued authorization.
     Return existing V26 digest; caller must use existing phase lifecycle.
     """
+    # Reject foreign/used counters outside this attempt's disposal lifecycle.
+    # Freshness is necessary, not proof of the caller's exclusive ownership.
+    if type(counter) is not BudgetCounter: raise TypeError('EXISTING_V26_REQUIRED')
+    if not counter.is_fresh_for_admission(): raise ValueError('COUNTER_NOT_FRESH')
     bound=False
     try:
-        if type(counter) is not BudgetCounter: raise TypeError('EXISTING_V26_REQUIRED')
         boot=_vector(bootstrap)
         if not boot[0] or not boot[3]: raise ValueError('BOOTSTRAP_REQUIRED')
         s=counter.snapshot()
@@ -55,15 +59,15 @@ def admit(counter, *, bootstrap, source, attempt, owner_context,
         bound=True
         counter.reserve_bound_emergency(d); counter.prepay_bound_phase(0,d)
         return d
-    except Exception as primary:
+    except (Exception, CancelledError) as primary:
         if bound:
             try: counter.abort_bound_plan()
-            except Exception as abort_error:
+            except (Exception, CancelledError) as abort_error:
                 primary.add_note('BOUND_ABORT_FAILED: '+type(abort_error).__name__)
         # Owner must invalidate this attempt and discard counter, including
         # unbound rejection. A callback error is not proof of disposal.
         try: dispose_rejected(attempt,counter)
-        except Exception as secondary:
+        except (Exception, CancelledError) as secondary:
             primary.add_note('REJECTED_ATTEMPT_DISPOSAL_FAILED: '+type(secondary).__name__)
             raise primary from secondary
         raise

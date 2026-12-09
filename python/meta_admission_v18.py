@@ -2,9 +2,12 @@
 No issuer, controller, durable disposal or physical tariff is supplied here.
 """
 from decimal import Decimal
+from asyncio import CancelledError
 from hashlib import sha256
+from sys import implementation, getsizeof
+from struct import calcsize
 from full_operation_v16 import admit, MAX, FORMAT, DOMAINS
-from market_math import MAX_ORDERFLOW_BATCH
+from market_math import MAX_ORDERFLOW_BATCH, _orderflow_decimal
 from orderflow_metrics import _project_records, _calculate_records
 
 
@@ -21,6 +24,13 @@ def context_for_count(owner_context, count, kernel_cost, iterator_ops, next_ops)
     return sha256(b'V18.meta.calculate.count.v1\0'+owner_context+marker+b''.join(x.to_bytes(8,'big') for x in (*kernel_cost,iterator_ops,next_ops))).digest()
 
 
+def _projection_shallow_floor(max_rows):
+    """Necessary CPython projection floor only; not a physical tariff."""
+    if implementation.name != 'cpython':
+        raise ValueError('META_RUNTIME_UNQUALIFIED')
+    return getsizeof([]) + max_rows * (calcsize('P') + getsizeof((None,None,None)))
+
+
 def run_review(counter, *, bootstrap, source, attempt, owner_context,
                count, bound_context, authenticated_quote, resolver, dispose_rejected,
                kernel_cost, iterator_ops, next_ops, initial_delta=Decimal(0)):
@@ -33,7 +43,9 @@ def run_review(counter, *, bootstrap, source, attempt, owner_context,
     # its count/cost commitment and authenticating the detailed envelope
     # happen INSIDE V16's independently prepaid bootstrap callback.
     # The outer entry and failed-prepayment path still need owner bounds.
+    projection_live = 0
     def verify_after_prepayment(size):
+        nonlocal projection_live
         raw = authenticated_quote(size)
         if context_for_count(owner_context,count,kernel_cost,iterator_ops,next_ops) != bound_context:
             raise ValueError('META_CONTEXT_BINDING')
@@ -43,7 +55,15 @@ def run_review(counter, *, bootstrap, source, attempt, owner_context,
             if type(raw) is not bytes or len(raw) != FORMAT.size:
                 raise ValueError('QUOTE_SIZE')
             max_rows = MAX_ORDERFLOW_BATCH if count is None else count
-            p2_ops = FORMAT.unpack(raw)[5+5+2*(5+len(DOMAINS))]
+            values = FORMAT.unpack(raw)
+            p2 = 10 + 2*(5+len(DOMAINS))
+            p2_ops = values[p2]
+            projection_live = values[p2+5+DOMAINS.index('python')]
+            if projection_live < _projection_shallow_floor(max_rows):
+                raise ValueError('META_PROJECTION_FLOOR_UNFUNDED')
+            p4 = 10 + 4*(5+len(DOMAINS))
+            if not kernel_cost[3] or any(cost > cap for cost, cap in zip(kernel_cost, values[p4:p4+5])):
+                raise ValueError('META_KERNEL_UNFUNDED')
             if iterator_ops+(max_rows+1)*next_ops > p2_ops:
                 raise ValueError('META_SENTINEL_UNFUNDED')
         return raw
@@ -55,6 +75,7 @@ def run_review(counter, *, bootstrap, source, attempt, owner_context,
             raise ValueError('META_COUNT_CAP')
         if not isinstance(initial_delta, Decimal) or not initial_delta.is_finite():
             raise ValueError('invalid initial delta')
+        _orderflow_decimal(initial_delta)
         counter.close_bound_phase(0,d)
         counter.prepay_bound_phase(1,d)
         stream = resolver()  # only after full admission + P1 prepay
@@ -72,6 +93,10 @@ def run_review(counter, *, bootstrap, source, attempt, owner_context,
                 except StopIteration:
                     return
                 yield item
+        # Conservatively keep the authenticated P2 Python envelope in logical
+        # effect custody through P4 and cleanup; this is not a physical tariff.
+        # P2 has already been paid, so this consumes only its allowance.
+        counter.reserve_memory(projection_live)
         rows = _project_records(prepaid_iterator(), expected_count=count)
         counter.close_bound_phase(2,d)
         counter.prepay_bound_phase(3,d)
@@ -88,11 +113,11 @@ def run_review(counter, *, bootstrap, source, attempt, owner_context,
             counter.prepay_bound_phase(i,d)
             counter.close_bound_phase(i,d)
         return result
-    except Exception as primary:
+    except (Exception, CancelledError) as primary:
         try: counter.abort_bound_plan()
-        except Exception as exc: primary.add_note('BOUND_ABORT_FAILED: '+type(exc).__name__)
+        except (Exception, CancelledError) as exc: primary.add_note('BOUND_ABORT_FAILED: '+type(exc).__name__)
         try: dispose_rejected(attempt,counter)
-        except Exception as exc:
+        except (Exception, CancelledError) as exc:
             primary.add_note('REJECTED_ATTEMPT_DISPOSAL_FAILED: '+type(exc).__name__)
             raise primary from exc
         raise

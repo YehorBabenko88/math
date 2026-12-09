@@ -57,6 +57,18 @@ class BudgetCounter:
         self._constituent_start = None
         self._emergency_active = None
         self._emergency_blocked = False
+    def is_fresh_for_admission(self):
+        """Read-only local eligibility, not authenticated owner identity.
+
+        The single-thread owner must supply an exclusively owned counter.
+        A previously charged, failed or bound counter is never reusable here.
+        No snapshot allocation, lifecycle transition or new spendable balance.
+        """
+        return (not self._failed and self._bound_plan is None
+                and self._ops == self._read == self._write == self._live == 0
+                and self._peak == self._output == 0
+                and len(self._kinds) == len(KINDS))
+
     def _check(self, checks):
         if self._failed:
             raise BudgetExceeded('BUDGET_EXCEEDED')
