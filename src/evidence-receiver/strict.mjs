@@ -2,22 +2,7 @@ export const blocked=()=>{throw Error('Confidential evidence BLOCKED');};
 export function need(ok){if(!ok)blocked();}
 // Bounded recursive JSON parser: duplicate keys and prototype names are denied.
 export function strictJson(input,maxBytes=65536){
- // Count UTF-8 bytes without materializing a second encoded buffer. String
- // inputs retain Buffer.byteLength's replacement semantics for lone surrogates.
- const raw=input instanceof Uint8Array;
- need(raw||typeof input==='string');
- if(raw){need(input.byteLength<=maxBytes);}else{
-  let bytes=0;
-  for(let j=0;j<input.length;j++){
-   const c=input.charCodeAt(j);
-   if(c<0x80)bytes++;else if(c<0x800)bytes+=2;
-   else if(c>=0xd800&&c<=0xdbff&&input.charCodeAt(j+1)>=0xdc00&&input.charCodeAt(j+1)<=0xdfff){bytes+=4;j++;}
-   else bytes+=3;
-   need(bytes<=maxBytes);
-  }
-  need(bytes<=maxBytes);
- }
- let text;try{text=raw?new TextDecoder('utf-8',{fatal:true}).decode(input):input;}catch{blocked();}let i=0,nodes=0;
+ need((typeof input==='string'||Buffer.isBuffer(input))&&Buffer.byteLength(input)<=maxBytes);let text;try{text=Buffer.isBuffer(input)?new TextDecoder('utf-8',{fatal:true}).decode(input):input;}catch{blocked();}let i=0,nodes=0;
  const white=()=>{while(/[\x20\t\n\r]/.test(text[i]??'')&&i<text.length)i++;};
  function string(){const start=i;need(text[i++]==='"');while(i<text.length){const c=text[i++];if(c==='"')return JSON.parse(text.slice(start,i));need(c.charCodeAt(0)>=32);if(c==='\\'){need(i<text.length);if(text[i++]==='u'){need(/^[a-fA-F0-9]{4}$/.test(text.slice(i,i+4)));i+=4;}}}blocked();}
  function value(depth){need(depth<=16&&++nodes<=4096);white();const c=text[i];if(c==='"')return string();if(c==='{'){i++;const obj=Object.create(null),seen=new Set();white();if(text[i]==='}'){i++;return obj;}for(;;){white();need(text[i]==='"');const k=string();need(!seen.has(k)&&!['__proto__','constructor','prototype'].includes(k));seen.add(k);white();need(text[i++]===':');obj[k]=value(depth+1);white();const end=text[i++];if(end==='}')return obj;need(end===',');}}
