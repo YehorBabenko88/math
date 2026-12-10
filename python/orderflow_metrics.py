@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Iterable
 from market_math import MAX_ORDERFLOW_BATCH, orderflow_volume_metrics, _orderflow_decimal
+from market_math import _positive_finite_decimal, _market_amount
 
 
 @dataclass(frozen=True)
@@ -60,3 +61,31 @@ def calculate(trades: Iterable[Trade], *, initial_delta: Decimal = Decimal(0)) -
         raise ValueError("initial_delta must be a finite Decimal")
     _orderflow_decimal(initial_delta)
     return _calculate_records(_project_records(trades), initial_delta)
+
+
+def _aggression_decay_values(values):
+    """Strict decline of a caller-selected numeric window; no time or side authority."""
+    if type(values) not in (list, tuple) or not 2 <= len(values) <= MAX_ORDERFLOW_BATCH:
+        raise ValueError("AGGRESSION_WINDOW_DOMAIN")
+    for value in values:
+        if type(value) is not Decimal:
+            raise ValueError("AGGRESSION_VOLUME_DOMAIN")
+        _positive_finite_decimal(_orderflow_decimal(value), zero_allowed=True)
+    return all(values[i - 1] > values[i] for i in range(1, len(values)))
+
+
+def _cvd_divergence_pair(previous_price, previous_cvd, current_price, current_cvd, *, direction):
+    """Legacy last-pair geometry on exact values, not a causal or trading signal."""
+    if type(direction) is not str or direction not in ("bullish", "bearish"):
+        raise ValueError("CVD_DIRECTION_DOMAIN")
+    for value in (previous_price, current_price):
+        if type(value) is not Decimal:
+            raise ValueError("CVD_PRICE_DOMAIN")
+        _positive_finite_decimal(_orderflow_decimal(value))
+    for value in (previous_cvd, current_cvd):
+        if type(value) is not Decimal:
+            raise ValueError("CVD_VALUE_DOMAIN")
+        _market_amount(value)
+    if direction == "bullish":
+        return current_price >= previous_price and current_cvd > previous_cvd
+    return current_price <= previous_price and current_cvd < previous_cvd
