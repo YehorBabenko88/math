@@ -30,6 +30,7 @@ py-modules = [
   "market_compute_api",
   "market_math",
   "market_math_crossing",
+  "market_math_l2_absorption",
   "market_math_wall_tracker",
   "math_resource_budget",
   "math_universe_diagnostics",
