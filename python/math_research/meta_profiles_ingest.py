@@ -318,7 +318,7 @@ def verify_bundle(root) -> dict:
             raise MetaBundleError("ROW_DIGEST_MISMATCH:" + name)
         rebuilt.append(_entry(name, True, count, digest.hexdigest(),
                               file_digest.hexdigest(), size))
-    if manifest != _manifest(manifest["source_label"], rebuilt):
+    if canonical_json_bytes(manifest) != canonical_json_bytes(_manifest(manifest["source_label"], rebuilt)):
         raise MetaBundleError("MANIFEST_MAPPING_MISMATCH")
     extra = sorted(files - expected_files)
     if extra:
@@ -406,6 +406,9 @@ CREATE TABLE IF NOT EXISTS profiles (
   buy_volume TEXT NOT NULL, sell_volume TEXT NOT NULL, profile TEXT NOT NULL,
   quality TEXT NOT NULL, row_json TEXT NOT NULL, first_manifest_sha256 TEXT NOT NULL,
   PRIMARY KEY (symbol, start_ts)) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS import_profiles (
+  manifest_sha256 TEXT NOT NULL, symbol TEXT NOT NULL, start_ts TEXT NOT NULL,
+  PRIMARY KEY (manifest_sha256, symbol, start_ts)) STRICT, WITHOUT ROWID;
 """
 
 
@@ -452,6 +455,44 @@ def _inside(path: Path, root: Path):
         return False
 
 
+def _verified_import(connection, manifest_sha):
+    """Re-read every imported row and projection before returning acceptance."""
+    stored = connection.execute(
+        "SELECT source_label, row_count, sha256, receipt FROM imports WHERE manifest_sha256=?",
+        (manifest_sha,)).fetchone()
+    if stored is None:
+        raise MetaBundleError("STORE_INTEGRITY_FAILURE")
+    label, expected_count, expected_digest, receipt_text = stored
+    digest, file_digest, count = new_row_digest(TABLE), sha256(), 0
+    for symbol, start_ts in connection.execute(
+            "SELECT symbol, start_ts FROM import_profiles WHERE manifest_sha256=? ORDER BY symbol, start_ts",
+            (manifest_sha,)):
+        row = connection.execute(
+            "SELECT symbol,start_ts,poc,volume,buy_volume,sell_volume,profile,quality,row_json "
+            "FROM profiles WHERE symbol=? AND start_ts=?", (symbol, start_ts)).fetchone()
+        try:
+            if row is None:
+                raise ValueError
+            encoded = row[-1].encode('ascii')
+            parsed = _loads(encoded)
+            _check_profile_row(parsed)
+            projection = list(row[:6]) + [_loads(row[6]), row[7]]
+            if canonical_json_bytes(parsed) != encoded or canonical_json_bytes(projection) != encoded:
+                raise ValueError
+            add_row(digest, encoded)
+            file_digest.update(encoded + b'\n')
+            count += 1
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise MetaBundleError("STORE_INTEGRITY_FAILURE") from exc
+    receipt = _receipt({'source_label': label}, manifest_sha,
+                       {'row_count': count, 'sha256': digest.hexdigest(),
+                        'file_sha256': file_digest.hexdigest()})
+    if ((count, digest.hexdigest()) != (expected_count, expected_digest)
+            or canonical_json_bytes(receipt).decode('ascii') != receipt_text):
+        raise MetaBundleError("STORE_INTEGRITY_FAILURE")
+    return receipt
+
+
 def ingest_bundle(root, store) -> dict:
     """Verify ``root`` and import its ``profiles`` into ``store`` atomically.
 
@@ -472,6 +513,7 @@ def ingest_bundle(root, store) -> dict:
         known = connection.execute("SELECT receipt FROM imports WHERE manifest_sha256=?",
                                    (manifest_sha,)).fetchone()
         if known is not None:
+            _verified_import(connection, manifest_sha)
             connection.execute("ROLLBACK")
             if known[0] != receipt_text:
                 raise MetaBundleError("STORE_RECEIPT_MISMATCH")
@@ -487,6 +529,8 @@ def ingest_bundle(root, store) -> dict:
             existing = connection.execute(
                 "SELECT row_json FROM profiles WHERE symbol=? AND start_ts=?",
                 (symbol, start_ts)).fetchone()
+            connection.execute("INSERT INTO import_profiles VALUES(?,?,?)",
+                               (manifest_sha, symbol, start_ts))
             if existing is not None:
                 if existing[0] != row_json:
                     raise MetaBundleError("PROFILE_CONFLICT:" + symbol + "@" + start_ts)
@@ -504,6 +548,7 @@ def ingest_bundle(root, store) -> dict:
         connection.execute("INSERT INTO imports VALUES(?,?,?,?,?)",
                            (manifest_sha, manifest["source_label"], count,
                             entry["sha256"], receipt_text))
+        _verified_import(connection, manifest_sha)
         connection.execute("COMMIT")
         return {"receipt": receipt, "inserted": inserted, "unchanged": unchanged,
                 "already_imported": False}
@@ -522,11 +567,12 @@ def store_receipts(store) -> list:
         raise MetaBundleError("STORE_MISSING")
     connection = _connect(store)
     try:
-        rows = connection.execute(
-            "SELECT receipt FROM imports ORDER BY manifest_sha256").fetchall()
+        connection.execute("BEGIN")
+        rows = [_verified_import(connection, key) for (key,) in connection.execute(
+            "SELECT manifest_sha256 FROM imports ORDER BY manifest_sha256").fetchall()]
     finally:
         connection.close()
-    return [json.loads(text) for (text,) in rows]
+    return rows
 
 
 # ---------------------------------------------------------------- domain objects
@@ -568,6 +614,13 @@ def load_imported_profiles(store, *, symbol=None) -> list:
         raise MetaBundleError("STORE_MISSING")
     connection = _connect(store)
     try:
+        connection.execute("BEGIN")
+        for (key,) in connection.execute("SELECT manifest_sha256 FROM imports").fetchall():
+            _verified_import(connection, key)
+        if connection.execute(
+                "SELECT 1 FROM profiles p WHERE NOT EXISTS (SELECT 1 FROM import_profiles i "
+                "WHERE i.symbol=p.symbol AND i.start_ts=p.start_ts) LIMIT 1").fetchone():
+            raise MetaBundleError("STORE_INTEGRITY_FAILURE")
         query = "SELECT row_json FROM profiles"
         args = ()
         if symbol is not None:

@@ -10,8 +10,8 @@ from research_ml_market_features import attach_external_series, attach_live_micr
 
 
 def rows(n):
-    # decision at the close of bar i (donor known_at = t + 60000)
-    return tuple(FeatureRow(i * 60000 + 60000, i * 60000 + 60000, i * 60000 + 60000,
+    # Strict Math clock: features available and mature before decision.
+    return tuple(FeatureRow(i * 60000 + 60000, i * 60000 + 59999, i * 60000 + 59999,
                             MappingProxyType({'return_1': 0.0}), 'UNKNOWN') for i in range(n))
 
 
@@ -27,8 +27,8 @@ SNAP = {
 class MarketFeatureTests(unittest.TestCase):
     def test_external_series_never_reads_after_feature_known_at(self):
         enriched = attach_external_series(rows(3), open_interest=[
-            {'open_time': 0, 'known_at': 60000, 'value': 100},
-            {'open_time': 999999, 'known_at': 999999, 'value': 999},
+            {'open_time': 0, 'known_at': 59999, 'maturity_ms': 59999, 'value': 100},
+            {'open_time': 999999, 'known_at': 999999, 'maturity_ms': 999999, 'value': 999},
         ])
         self.assertEqual(enriched[0].values['open_interest'], 100)
         self.assertEqual(enriched[-1].values['open_interest'], 100)
@@ -36,7 +36,7 @@ class MarketFeatureTests(unittest.TestCase):
 
     def test_live_microstructure_is_causal_and_marks_missing_and_stale(self):
         r = rows(4)
-        snaps = [dict(SNAP, t=r[1].decision_ms - 60000, known_at=r[1].decision_ms)]
+        snaps = [dict(SNAP, t=r[1].decision_ms - 60000, known_at=r[1].decision_ms - 1, maturity_ms=r[1].decision_ms - 1)]
         out = attach_live_microstructure(r, snaps, max_age_ms=60000)
         self.assertEqual(out[0].values['micro_available'], 0.0)
         self.assertEqual(out[1].values['micro_available'], 1.0)
@@ -47,21 +47,21 @@ class MarketFeatureTests(unittest.TestCase):
 
     def test_future_microstructure_snapshot_is_never_read(self):
         r = rows(2)
-        out = attach_live_microstructure(r, [{'t': 0, 'known_at': r[0].decision_ms + 1, 'bid': 100, 'ask': 101}])
+        out = attach_live_microstructure(r, [{'t': 0, 'known_at': r[0].decision_ms + 1, 'maturity_ms': r[0].decision_ms + 1, 'bid': 100, 'ask': 101}])
         self.assertEqual(out[0].values['micro_available'], 0.0)
 
     # negative controls
-    def test_future_funding_and_default_bar_delay_are_not_visible(self):
+    def test_future_funding_and_declared_bar_maturity_are_not_visible(self):
         r = rows(1)  # decision at 60000
-        out = attach_external_series(r, funding=[{'funding_time': 60001, 'rate': .01}],
-                                     long_short_ratio=[{'open_time': 0, 'long_short_ratio': 2.0}])
+        out = attach_external_series(r, funding=[{'funding_time': 60001, 'known_at': 60001, 'maturity_ms': 60001, 'rate': .01}],
+                                     long_short_ratio=[{'open_time': 0, 'known_at': 300000, 'maturity_ms': 300000, 'long_short_ratio': 2.0}])
         self.assertNotIn('funding_rate', out[0].values)
-        # open_time 0 + 300000ms default bar delay is not yet known at 60000
+        # Explicit adapter-declared maturity at 300000 is not yet known at 60000
         self.assertNotIn('long_short_ratio', out[0].values)
 
     def test_values_stay_read_only_and_inputs_are_not_mutated(self):
         r = rows(2)
-        out = attach_external_series(r, funding=[{'funding_time': 0, 'rate': .01}])
+        out = attach_external_series(r, funding=[{'funding_time': 0, 'known_at': 0, 'maturity_ms': 0, 'rate': .01}])
         self.assertNotIn('funding_rate', r[0].values)
         with self.assertRaises(TypeError):
             out[0].values['funding_rate'] = 1.0

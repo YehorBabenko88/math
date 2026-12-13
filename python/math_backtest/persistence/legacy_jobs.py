@@ -37,6 +37,11 @@ def migrate_legacy_jobs(con):
     """Copy legacy ``strattester_jobs`` rows into ``math_backtest_jobs``; return a receipt."""
     try:
         with con.cursor() as cur:
+            # COUNT, copy and conflict receipt must observe one source snapshot.
+            # READ COMMITTED could copy rows appended after COUNT and report a
+            # negative already_present count. Concurrent target conflicts may
+            # instead abort this repeatable-read transaction for an explicit retry.
+            cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             cur.execute(CREATE_TARGET_SQL)
             cur.execute(LEGACY_PRESENT_SQL)
             present = bool(cur.fetchone()[0])

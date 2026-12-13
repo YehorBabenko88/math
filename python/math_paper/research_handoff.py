@@ -55,7 +55,7 @@ def row_quality(dataset, row):
         return False
 
     def finite(value):
-        return type(value) in (int, float) and math.isfinite(value)
+        return type(value) in (int, float) and abs(value) <= 1e100 and math.isfinite(value)
     if dataset in ('candles', 'mark_price', 'index_price', 'premium_index', 'open_interest'):
         if type(row.get('complete')) not in (bool, int) or row['complete'] != 1:
             return False
@@ -121,7 +121,7 @@ def validate(record):
         s = record['strategy']
         if not s['id'] or not s['version'] or not re.fullmatch('[0-9a-f]{64}', s['fingerprint']) or not isinstance(s['parameters'], dict): return 'STRATEGY_INVALID'
         if type(record['completed_at_ms']) is not int or record['completed_at_ms'] < 0: return 'COMPLETION_INVALID'
-        if record['completed_at_ms'] < d['end_ms']: return 'COMPLETION_INVALID'
+        if record['completed_at_ms'] < max(d['end_ms'] + step_ms(x['timeframe']) for x in descriptors): return 'COMPLETION_INVALID'
         if not isinstance(record['model'], dict) or not isinstance(record['execution_assumptions'], dict): return 'ASSUMPTIONS_INVALID'
         if not isinstance(record['metrics'], (dict, list, tuple)): return 'METRICS_INVALID'
         model = record['model']; assumptions = record['execution_assumptions']
@@ -163,17 +163,21 @@ class FrozenDatasets:
         return self.entries[(dataset, timeframe)]
 
     def iter_candles(self, symbol, timeframe, start_ms=None, end_ms=None):
-        return iter(self._entry(symbol, 'candles', timeframe)['objects'])
+        return iter(x for x in self._entry(symbol, 'candles', timeframe)['objects']
+                    if (start_ms is None or x.open_time >= start_ms) and (end_ms is None or x.open_time <= end_ms))
 
     def iter_public_trade_aggregates(self, symbol, timeframe, start_ms=None, end_ms=None):
         entry = self.entries.get(('public_trade_aggregates', timeframe)) or self.entries.get(('public_trades', timeframe))
         if symbol != self.symbol or entry is None:
             raise ValueError('snapshot mismatch')
-        return iter(dict(x) for x in entry['objects'])
+        return iter(dict(x) for x in entry['objects']
+                    if (start_ms is None or _row_time(x) >= start_ms) and (end_ms is None or _row_time(x) <= end_ms))
 
     def coverage(self, symbol, dataset, timeframe='1m', **kwargs):
-        times = self._entry(symbol, dataset, timeframe)['times']
-        return SimpleNamespace(count=len(times), gaps=(), earliest=times[0], latest=times[-1])
+        times = [t for t in self._entry(symbol, dataset, timeframe)['times']
+                 if (kwargs.get('start_ms') is None or t >= kwargs['start_ms'])
+                 and (kwargs.get('end_ms') is None or t <= kwargs['end_ms'])]
+        return SimpleNamespace(count=len(times), gaps=(), earliest=times[0] if times else None, latest=times[-1] if times else None)
 
     def validate_range(self, symbol, dataset, timeframe, start_ms, end_ms, step_ms):
         entry = self._entry(symbol, dataset, timeframe)
@@ -245,9 +249,16 @@ def execute_owned(definition, history, symbol, start_ms, end_ms, result_store, *
     require_execution_permission(definition, research_permission)
     if checkpoint is not None: raise ValueError('CHECKPOINT_BINDING_UNAVAILABLE')
     if parameters: raise ValueError('PARAMETERS_ADAPTER_UNAVAILABLE')
-    if type(start_ms) is not int or type(end_ms) is not int or start_ms < 0 or end_ms < start_ms: raise ValueError('BOUNDS_INVALID')
+    if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms <= end_ms <= 2**53-1: raise ValueError('BOUNDS_INVALID')
     if any(getattr(req, 'lookback_ms', None) is not None for req in definition.requirements):
         raise ValueError('LOOKBACK_BINDING_UNAVAILABLE')
+    closed_before_ms = time.time_ns() // 1000000 if closed_before_ms is None else closed_before_ms
+    if type(closed_before_ms) is not int or not 0 <= closed_before_ms <= 2**53-1:
+        raise ValueError('CLOSED_CUTOFF_INVALID')
+    for req in definition.requirements:
+        for timeframe in req.timeframes or ('1m',):
+            if end_ms + step_ms(timeframe) > closed_before_ms:
+                raise ValueError('INPUT_WINDOW_NOT_CLOSED')
     frozen, payload = freeze_inputs(definition, history, symbol, start_ms, end_ms)
     timeframes = sorted({x['timeframe'] for x in payload})
     dataset = dict(source_identity=source_identity, market_type=market_type, symbol=symbol, timeframe=','.join(timeframes),
