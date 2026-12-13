@@ -9,9 +9,12 @@ description = "Math numerical SDK (REVIEW candidate)"
 requires-python = ">=3.13,<3.14"
 dependencies = []
 
+[project.optional-dependencies]
+research-oracles = ["numpy>=2,<3", "torch>=2,<3"]
+
 [tool.setuptools]
 package-dir = {"" = "python"}
-packages = ["math_paper"]
+packages = ["math_paper", "math_research", "math_research.alphafold_training", "math_research.mwi_offline", "math_research.oracles"]
 include-package-data = false
 py-modules = [
   "financial_structure",
