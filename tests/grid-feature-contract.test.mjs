@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {inspectGridFeatureHandoff} from '../src/grid-feature-contract.mjs';
+import {inspectGridFeatureHandoff,GRID_FEATURE_PRODUCERS} from '../src/grid-feature-contract.mjs';
 const handoff={api_version:{major:1,minor:1},producer:'strattester',mode:'HISTORICAL',
  execution_authority:false,dataset:{coverage:'COMPLETE',missing_data:[]}};
 const rows=()=>[0,1].map(i=>({closeTime:(i+1)*60000,availableAt:(i+1)*60000,
@@ -26,4 +26,16 @@ test('future-available rows and incomplete coverage fail closed',()=>{
  const invalid=rows();invalid[1].availableAt=invalid[1].closeTime+1;
  assert.equal(inspectGridFeatureHandoff(handoff,invalid,true).reason,'TIME_CAUSALITY_UNVERIFIED');
  assert.equal(inspectGridFeatureHandoff({...handoff,dataset:{coverage:'PARTIAL',missing_data:[1]}},rows(),true).reason,'INCOMPLETE_DATASET');
+});
+test('market_data owner Grid is an accepted producer; legacy strattester replay still parses',()=>{
+ for(const producer of ['bybit-cluster-grid','strattester']){
+  const r=inspectGridFeatureHandoff({...handoff,producer},rows(),true);
+  assert.equal(r.status,'SCHEMA_COMPATIBLE_NOT_ATTESTED');assert.equal(r.trading,'DISABLED');assert.equal(r.admission,'BLOCKED');
+ }
+ assert.deepEqual([...GRID_FEATURE_PRODUCERS],['bybit-cluster-grid','strattester']);
+ assert.throws(()=>{GRID_FEATURE_PRODUCERS.push('x')});
+});
+test('unknown, retired-module or look-alike producers are refused',()=>{
+ for(const producer of ['meta_analyse','grid','market_data','Bybit-Cluster-Grid','',undefined,null,1])
+  assert.equal(inspectGridFeatureHandoff({...handoff,producer},rows(),true).reason,'INVALID_HANDOFF');
 });
