@@ -14,8 +14,8 @@ def main(argv=None):
     q.add_argument("strategy_id")
     q.add_argument("strategy_version")
     args = parser.parse_args(argv)
-    root = os.environ.get("GRID_BACKTEST_ROOT", "backtest")
-    dsn = os.environ.get("POSTGRES_DSN")
+    root = os.environ.get("MATH_BACKTEST_ROOT", "backtest")
+    dsn = os.environ.get("MATH_BACKTEST_POSTGRES_DSN")
     if args.command == "enqueue":
         state = open_state(root, dsn)
         try:
@@ -23,10 +23,10 @@ def main(argv=None):
         finally:
             state.close()
         return 0
-    if not dsn:
-        print("POSTGRES_DSN is required", file=sys.stderr)
+    if os.environ.get("MATH_BACKTEST_STATE") == "postgres" and not dsn:
+        print("MATH_BACKTEST_POSTGRES_DSN is required for postgres state", file=sys.stderr)
         return 2
-    return build_worker(root, dsn, node_id=os.environ.get("GRID_NODE_ID")).run()
+    return build_worker(root, dsn, node_id=os.environ.get("MATH_BACKTEST_NODE_ID")).run()
 
 
 if __name__ == "__main__":

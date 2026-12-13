@@ -1,24 +1,29 @@
-"""Market history for backtests, read from Grid's own PostgreSQL tables.
+"""Market history for backtests, supplied as plain versioned records.
 
-Strattester used to download Bybit history into its own SQLite store. Grid
-already collects that history, so a backtest now loads the requested window
-from Grid into a ``MemoryMarketStore`` and runs synchronously on it.
+Relocated from Grid ``grid/backtest/market_store.py``. In Grid the module also
+read Grid's own PostgreSQL tables (``ohlcv_1m``, ``candles_1m``,
+``derivatives_metrics``) via asyncpg in ``load_from_grid``. Math must not read
+another module's tables, so that reader is replaced by a typed input boundary:
+``load_market_history`` accepts one ``math.backtest.market-history.v1``
+document (plain JSON-compatible records, see ``MARKET_HISTORY_SCHEMA``) and
+builds the same ``MemoryMarketStore`` with the same per-row conversion
+``load_from_grid`` applied. Producing that document from Grid's history is the
+Grid side of the boundary (a versioned export), not Math code.
 
-Sources (all written by Grid's collectors and backfill):
+Datasets (names and row shapes unchanged from Grid):
 
-- ``candles``: ``ohlcv_1m`` (Bybit REST klines, one row per minute,
-  including minutes without trades), rolled up to the requested timeframe.
-- ``public_trade_aggregates``: ``candles_1m`` (Grid's trade aggregation:
-  buy/sell volume, trade count). Minutes without trades have no row.
+- ``candles``: 1m OHLCV records (``candles_1m``), rolled up to the requested
+  timeframe on read.
+- ``public_trade_aggregates``: 1m buy/sell volume and trade count
+  (``trade_aggregates_1m``). Minutes without trades have no row.
 - ``mark_price``, ``index_price``, ``open_interest``, ``funding``,
-  ``premium_index``, ``long_short_ratio``: ``derivatives_metrics``, filled by
-  ``grid.derivatives_backfill`` (point values per timestamp).
+  ``premium_index``, ``long_short_ratio``: point values per timestamp
+  (``derivatives``).
 """
 from __future__ import annotations
 
-import json
+import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from .coverage import Coverage, TimeRange
 
@@ -134,67 +139,124 @@ class MemoryMarketStore:
         return Coverage(times[0], times[-1], len(times), gaps)
 
 
-def _ms(ts):
-    return int(ts.timestamp() * 1000)
+MARKET_HISTORY_SCHEMA = "math.backtest.market-history.v1"
+_SECTIONS = ("candles_1m", "trade_aggregates_1m", "derivatives")
+_DERIVATIVE_FIELDS = ("open_interest", "funding_rate", "mark_price", "index_price", "premium_index",
+                      "long_short_buy_ratio", "long_short_sell_ratio")
 
 
-def _dt(ms):
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+class MarketHistoryError(ValueError):
+    """A market-history document was refused; ``code`` names the reason."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
 
 
-def _f(value):
-    return None if value is None else float(value)
+def _int(value, code):
+    if type(value) is not int or value < 0:
+        raise MarketHistoryError(code, repr(value))
+    return value
 
 
-OHLCV_SQL = """
-SELECT ts, open, high, low, close, volume, turnover FROM ohlcv_1m
-WHERE symbol=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts LIMIT $4
-"""
-TRADE_AGG_SQL = """
-SELECT ts, buy_volume, sell_volume, trade_count, close FROM candles_1m
-WHERE symbol=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts LIMIT $4
-"""
-DERIVATIVES_SQL = """
-SELECT ts, open_interest, funding_rate, mark_price, index_price, extra FROM derivatives_metrics
-WHERE symbol=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts LIMIT $4
-"""
+def _num(value, field):
+    """Finite number from int/float/decimal string (Grid stores NUMERIC); bools refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise MarketHistoryError("INVALID_NUMBER", field)
+    try:
+        out = float(value)
+    except ValueError as exc:
+        raise MarketHistoryError("INVALID_NUMBER", field) from exc
+    if not math.isfinite(out):
+        raise MarketHistoryError("NONFINITE_NUMBER", field)
+    return out
 
 
-async def load_from_grid(con, symbol, start_ms, end_ms, store=None):
-    """Load one symbol's window from Grid's tables into a MemoryMarketStore.
+def _opt(value, field):
+    return None if value is None else _num(value, field)
 
-    ``con`` is an asyncpg connection or pool. The window is inclusive.
+
+def _rows(history, section, start_ms, end_ms, *, minute):
+    rows = history.get(section, [])
+    if not isinstance(rows, list):
+        raise MarketHistoryError("INVALID_SECTION", section)
+    if len(rows) > MAX_ROWS:
+        raise MarketHistoryError("ROW_LIMIT", section)
+    seen, out = set(), []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise MarketHistoryError("INVALID_ROW", section)
+        t = _int(row.get("open_time"), "INVALID_OPEN_TIME")
+        if minute and t % MINUTE_MS:
+            raise MarketHistoryError("OFF_GRID_OPEN_TIME", f"{section} {t}")
+        if not history["start_ms"] <= t <= history["end_ms"]:
+            raise MarketHistoryError("ROW_OUTSIDE_WINDOW", f"{section} {t}")
+        if t in seen:
+            raise MarketHistoryError("DUPLICATE_OPEN_TIME", f"{section} {t}")
+        seen.add(t)
+        if _in_range(t, start_ms, end_ms):
+            out.append((t, row))
+    return sorted(out, key=lambda item: item[0])
+
+
+def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
+    """Load one symbol's ``math.backtest.market-history.v1`` document into a MemoryMarketStore.
+
+    Replaces Grid's ``load_from_grid(con, symbol, start_ms, end_ms)``: the same
+    conversion per row, but over caller-supplied records instead of Grid's
+    tables. The document's ``[start_ms, end_ms]`` window is inclusive; rows
+    outside it, off the minute grid (1m sections), duplicated, non-finite or
+    over ``MAX_ROWS`` refuse the whole document (fail closed). ``start_ms`` /
+    ``end_ms`` optionally narrow what is loaded (inclusive).
     """
-    if end_ms < start_ms:
+    if not isinstance(history, dict) or history.get("schema") != MARKET_HISTORY_SCHEMA:
+        raise MarketHistoryError("UNSUPPORTED_SCHEMA", repr(getattr(history, "get", lambda _k: None)("schema")))
+    unknown = set(history) - {"schema", "symbol", "start_ms", "end_ms", *_SECTIONS}
+    if unknown:
+        raise MarketHistoryError("UNKNOWN_FIELD", ",".join(sorted(unknown)))
+    symbol = history.get("symbol")
+    if not isinstance(symbol, str) or not symbol:
+        raise MarketHistoryError("INVALID_SYMBOL")
+    lo = _int(history.get("start_ms"), "INVALID_WINDOW")
+    hi = _int(history.get("end_ms"), "INVALID_WINDOW")
+    if hi < lo:
+        raise MarketHistoryError("INVALID_WINDOW", "end_ms precedes start_ms")
+    if start_ms is not None and end_ms is not None and end_ms < start_ms:
         raise ValueError("end_ms precedes start_ms")
     store = store or MemoryMarketStore()
-    args = (symbol, _dt(start_ms), _dt(end_ms), MAX_ROWS)
-    store.add_candles(
-        Candle(symbol, "1m", _ms(r["ts"]), float(r["open"]), float(r["high"]), float(r["low"]),
-               float(r["close"]), float(r["volume"]), _f(r["turnover"]))
-        for r in await con.fetch(OHLCV_SQL, *args))
+    candles = []
+    for t, r in _rows(history, "candles_1m", start_ms, end_ms, minute=True):
+        candles.append(Candle(symbol, "1m", t, _num(r.get("open"), "open"), _num(r.get("high"), "high"),
+                              _num(r.get("low"), "low"), _num(r.get("close"), "close"),
+                              _num(r.get("volume"), "volume"), _opt(r.get("turnover"), "turnover")))
+    store.add_candles(candles)
     aggregates = []
-    for r in await con.fetch(TRADE_AGG_SQL, *args):
-        buy, sell = float(r["buy_volume"]), float(r["sell_volume"])
-        aggregates.append({"open_time": _ms(r["ts"]), "buy_volume": buy, "sell_volume": sell,
-                           "delta": buy - sell, "turnover": None, "trade_count": int(r["trade_count"]),
+    for t, r in _rows(history, "trade_aggregates_1m", start_ms, end_ms, minute=True):
+        buy, sell = _num(r.get("buy_volume"), "buy_volume"), _num(r.get("sell_volume"), "sell_volume")
+        count = r.get("trade_count")
+        if type(count) is not int or count < 0:
+            raise MarketHistoryError("INVALID_NUMBER", "trade_count")
+        aggregates.append({"open_time": t, "buy_volume": buy, "sell_volume": sell,
+                           "delta": buy - sell, "turnover": None, "trade_count": count,
                            "vwap": None, "max_trade": None})
     store.add_rows(symbol, "public_trade_aggregates", aggregates)
     series = {"mark_price": [], "index_price": [], "open_interest": [], "funding": [],
               "premium_index": [], "long_short_ratio": []}
-    for r in await con.fetch(DERIVATIVES_SQL, *args):
-        t = _ms(r["ts"])
-        extra = r["extra"] if isinstance(r["extra"], dict) else json.loads(r["extra"] or "{}")
-        if extra.get("premium_index") is not None:
-            series["premium_index"].append({"open_time": t, "value": float(extra["premium_index"])})
-        if extra.get("long_short_buy_ratio") is not None:
-            buy, sell = float(extra["long_short_buy_ratio"]), float(extra.get("long_short_sell_ratio") or 0)
+    for t, r in _rows(history, "derivatives", start_ms, end_ms, minute=False):
+        extra = set(r) - {"open_time", *_DERIVATIVE_FIELDS}
+        if extra:
+            raise MarketHistoryError("UNKNOWN_FIELD", ",".join(sorted(extra)))
+        if r.get("premium_index") is not None:
+            series["premium_index"].append({"open_time": t, "value": _num(r["premium_index"], "premium_index")})
+        if r.get("long_short_buy_ratio") is not None:
+            buy = _num(r["long_short_buy_ratio"], "long_short_buy_ratio")
+            sell = _num(r.get("long_short_sell_ratio") or 0, "long_short_sell_ratio")
             series["long_short_ratio"].append({"open_time": t, "buy_ratio": buy, "sell_ratio": sell,
                                                "long_short_ratio": buy / sell if sell else None})
         for dataset, column in (("mark_price", "mark_price"), ("index_price", "index_price"),
                                 ("open_interest", "open_interest"), ("funding", "funding_rate")):
-            if r[column] is not None:
-                series[dataset].append({"open_time": t, "value": float(r[column])})
+            if r.get(column) is not None:
+                series[dataset].append({"open_time": t, "value": _num(r[column], column)})
     for dataset, rows in series.items():
         store.add_rows(symbol, dataset, rows)
     return store

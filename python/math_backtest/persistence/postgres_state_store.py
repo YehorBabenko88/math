@@ -23,7 +23,7 @@ class PostgresStateStore:
         except ImportError as exc: raise RuntimeError('PostgreSQL support requires psycopg') from exc
         con=psycopg.connect(dsn)
         with con.cursor() as cur:
-            cur.execute('CREATE TABLE IF NOT EXISTS strattester_jobs(id TEXT PRIMARY KEY,payload JSONB NOT NULL)')
+            cur.execute('CREATE TABLE IF NOT EXISTS math_backtest_jobs(id TEXT PRIMARY KEY,payload JSONB NOT NULL)')
             cur.execute('CREATE TABLE IF NOT EXISTS strattester_nodes(node_id TEXT PRIMARY KEY,last_seen DOUBLE PRECISION NOT NULL,meta JSONB NOT NULL DEFAULT \'{}\'::jsonb)')
             cur.execute("ALTER TABLE strattester_nodes ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0")
             cur.execute('''CREATE TABLE IF NOT EXISTS strattester_brain_lease(
@@ -55,7 +55,7 @@ class PostgresStateStore:
         return d
     def put_job(self,job):
         with self.con.cursor() as cur:
-            cur.execute('INSERT INTO strattester_jobs(id,payload) VALUES(%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',
+            cur.execute('INSERT INTO math_backtest_jobs(id,payload) VALUES(%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',
                         (job.id,json.dumps(self._encode(job))))
         self.con.commit()
     @staticmethod
@@ -66,10 +66,10 @@ class PostgresStateStore:
         return Job(**d)
     def get_job(self,job_id):
         with self.con.cursor() as cur:
-            cur.execute('SELECT payload FROM strattester_jobs WHERE id=%s',(job_id,)); r=cur.fetchone()
+            cur.execute('SELECT payload FROM math_backtest_jobs WHERE id=%s',(job_id,)); r=cur.fetchone()
         return self._decode(r[0]) if r else None
     def list_jobs(self):
-        with self.con.cursor() as cur: cur.execute('SELECT payload FROM strattester_jobs ORDER BY id'); rows=cur.fetchall()
+        with self.con.cursor() as cur: cur.execute('SELECT payload FROM math_backtest_jobs ORDER BY id'); rows=cur.fetchall()
         return [self._decode(r[0]) for r in rows]
 
     def claim_ready_jobs(self,owner:str,limit:int=1,now:float|None=None,lease_seconds:float=300,job_ids=None,node_id=None):
@@ -78,14 +78,14 @@ class PostgresStateStore:
         claimed=[]
         try:
             with self.con.cursor() as cur:
-                cur.execute('SELECT id,payload FROM strattester_jobs FOR UPDATE SKIP LOCKED')
+                cur.execute('SELECT id,payload FROM math_backtest_jobs FOR UPDATE SKIP LOCKED')
                 rows=cur.fetchall()
                 jobs=[]
                 for job_id,payload in rows:
                     job=self._decode(payload)
                     recovered=job.recover_stale(now)
                     if recovered!=job:
-                        cur.execute('UPDATE strattester_jobs SET payload=%s::jsonb WHERE id=%s',
+                        cur.execute('UPDATE math_backtest_jobs SET payload=%s::jsonb WHERE id=%s',
                                     (json.dumps(self._encode(recovered)),job_id))
                     jobs.append(recovered)
                 active_keys={
@@ -102,7 +102,7 @@ class PostgresStateStore:
                     if job.resource_key:
                         cur.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",(job.resource_key,))
                         if not bool(cur.fetchone()[0]): continue
-                        cur.execute("""SELECT payload FROM strattester_jobs
+                        cur.execute("""SELECT payload FROM math_backtest_jobs
                             WHERE payload->>'resource_key'=%s
                               AND payload->>'state' IN ('LEASED','RUNNING')
                               AND COALESCE((payload->>'lease_until')::double precision,0)>=%s
@@ -110,7 +110,7 @@ class PostgresStateStore:
                         if cur.fetchone() is not None: continue
                     leased=job.with_state(JobState.LEASED,lease_owner=owner,lease_until=now+lease_seconds,
                                           lease_token=job.lease_token+1,error=None)
-                    cur.execute('UPDATE strattester_jobs SET payload=%s::jsonb WHERE id=%s',
+                    cur.execute('UPDATE math_backtest_jobs SET payload=%s::jsonb WHERE id=%s',
                                 (json.dumps(self._encode(leased)),job.id))
                     claimed.append(leased)
                     if leased.resource_key: active_keys.add(leased.resource_key)
@@ -122,7 +122,7 @@ class PostgresStateStore:
         now=time.time() if now is None else float(now)
         try:
             with self.con.cursor() as cur:
-                cur.execute('SELECT payload FROM strattester_jobs WHERE id=%s FOR UPDATE',(job_id,))
+                cur.execute('SELECT payload FROM math_backtest_jobs WHERE id=%s FOR UPDATE',(job_id,))
                 row=cur.fetchone()
                 if row is None:
                     self.con.rollback(); return False
@@ -130,7 +130,7 @@ class PostgresStateStore:
                 if job.lease_owner!=owner or job.lease_token!=lease_token or job.state not in _ACTIVE:
                     self.con.rollback(); return False
                 renewed=job.with_state(job.state,lease_until=now+lease_seconds)
-                cur.execute('UPDATE strattester_jobs SET payload=%s::jsonb WHERE id=%s',
+                cur.execute('UPDATE math_backtest_jobs SET payload=%s::jsonb WHERE id=%s',
                             (json.dumps(self._encode(renewed)),job_id))
             self.con.commit(); return True
         except Exception:
@@ -139,14 +139,14 @@ class PostgresStateStore:
     def compare_and_swap_job(self,expected,replacement):
         try:
             with self.con.cursor() as cur:
-                cur.execute('SELECT payload FROM strattester_jobs WHERE id=%s FOR UPDATE',(expected.id,))
+                cur.execute('SELECT payload FROM math_backtest_jobs WHERE id=%s FOR UPDATE',(expected.id,))
                 row=cur.fetchone()
                 if row is None:
                     self.con.rollback(); return False
                 current=self._decode(row[0])
                 if current.state!=expected.state or current.lease_token!=expected.lease_token or current.target_node!=expected.target_node or current.lease_owner!=expected.lease_owner:
                     self.con.rollback(); return False
-                cur.execute('UPDATE strattester_jobs SET payload=%s::jsonb WHERE id=%s',
+                cur.execute('UPDATE math_backtest_jobs SET payload=%s::jsonb WHERE id=%s',
                             (json.dumps(self._encode(replacement)),expected.id))
             self.con.commit(); return True
         except Exception:
@@ -161,7 +161,7 @@ class PostgresStateStore:
     def transition_claimed(self,job_id,owner,lease_token,state,**changes):
         try:
             with self.con.cursor() as cur:
-                cur.execute('SELECT payload FROM strattester_jobs WHERE id=%s FOR UPDATE',(job_id,))
+                cur.execute('SELECT payload FROM math_backtest_jobs WHERE id=%s FOR UPDATE',(job_id,))
                 row=cur.fetchone()
                 if row is None:
                     self.con.rollback(); return False
@@ -169,7 +169,7 @@ class PostgresStateStore:
                 if job.lease_owner!=owner or job.lease_token!=lease_token:
                     self.con.rollback(); return False
                 updated=job.with_state(state,**changes)
-                cur.execute('UPDATE strattester_jobs SET payload=%s::jsonb WHERE id=%s',
+                cur.execute('UPDATE math_backtest_jobs SET payload=%s::jsonb WHERE id=%s',
                             (json.dumps(self._encode(updated)),job_id))
             self.con.commit(); return True
         except Exception:
@@ -419,5 +419,10 @@ class PostgresStateStore:
             cur.execute('SELECT 1 FROM strattester_learning_events WHERE decision_id=%s AND horizon=%s',
                         (str(decision_id),str(horizon)))
             return cur.fetchone() is not None
+
+    def migrate_legacy_jobs(self):
+        """Copy rows from a legacy ``strattester_jobs`` table (read-only, idempotent)."""
+        from math_backtest.persistence.legacy_jobs import migrate_legacy_jobs
+        return migrate_legacy_jobs(self.con)
 
     def close(self): self.con.close()

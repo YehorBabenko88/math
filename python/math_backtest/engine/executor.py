@@ -1,12 +1,7 @@
 from dataclasses import dataclass
 from math_backtest.strategies.base import strategy_fingerprint
-
-@dataclass(frozen=True)
-class StrategyResult:
-    strategy_id:str
-    strategy_version:str
-    fingerprint:str
-    output:object
+# One result type in Math: identical dataclass already ported from Strattester.
+from math_paper.research_execution import StrategyResult
 
 @dataclass(frozen=True)
 class StrategyContext:

@@ -1,12 +1,9 @@
-from .base import StrategyDefinition
+"""Strategy registry for backtests: Math's single registry (``math_paper.contracts``).
 
-class StrategyRegistry:
-    def __init__(self): self._items={}
-    def register(self,definition:StrategyDefinition):
-        key=(definition.id,definition.version)
-        if key in self._items: raise ValueError(f'duplicate strategy {key}')
-        self._items[key]=definition
-    def discover(self): return list(self._items.values())
-    def set_enabled(self,strategy_id,version,enabled):
-        old=self._items[(strategy_id,version)]
-        self._items[(strategy_id,version)]=StrategyDefinition(old.id,old.version,old.requirements,old.implementation,enabled,old.feature_versions)
+Relocated from Grid ``grid/backtest/strategies/registry.py``, which duplicated
+``math_paper.contracts.StrategyRegistry`` (same register/discover/set_enabled
+semantics; Math's additionally type-checks its inputs).
+"""
+from math_paper.contracts import StrategyRegistry
+
+__all__ = ['StrategyRegistry']

@@ -1,33 +1,43 @@
-"""Backtest service: Strattester's job worker running on Grid's market history.
+"""Backtest service: the backtest job worker running on supplied market history.
 
-Jobs (``engine.jobs.Job`` with ``job_type='backtest'``, ``symbol``,
-``strategy_id``, ``strategy_version``) are queued in the state store. The
-worker claims them under a lease, loads the symbol's history from Grid's
-PostgreSQL, runs the strategy and stores the result in the result store that
-Grid's ``/market/v1/research`` endpoint serves.
+Relocated from Grid ``grid/backtest/service.py`` (owner decisions D3/D7:
+backtest compute belongs to Math). Jobs (``engine.jobs.Job`` with
+``job_type='backtest'``, ``symbol``, ``strategy_id``, ``strategy_version``)
+are queued in the state store. The worker claims them under a lease, loads the
+symbol's history, runs the strategy and stores the result in the result store.
+
+Boundary change versus Grid: Grid's executor read history straight from Grid's
+PostgreSQL tables. Math never reads another module's tables, so history comes
+in as ``math.backtest.market-history.v1`` documents (see
+``market_store.load_market_history``): by default one JSON file per symbol in
+``MATH_BACKTEST_HISTORY_DIR`` (``<root>/history/<SYMBOL>.json``), or any
+``load(symbol, start_ms, end_ms)`` callable returning a market store.
 
 Configuration (environment):
 
-- ``POSTGRES_DSN``: Grid's database (market history; also the job state when
-  ``GRID_BACKTEST_STATE`` is ``postgres``).
-- ``GRID_BACKTEST_ROOT``: directory for the SQLite job state, the result store
-  (``results/research_results.sqlite3``) and logs. Default ``./backtest``.
-- ``GRID_BACKTEST_STATE``: ``sqlite`` (default) or ``postgres``.
-- ``GRID_NODE_ID``: this node's id for job placement and fencing.
+- ``MATH_BACKTEST_ROOT``: directory for the SQLite job state, the result store
+  (``results/research_results.sqlite3``), history files and logs.
+  Default ``./backtest``.
+- ``MATH_BACKTEST_STATE``: ``sqlite`` (default) or ``postgres``.
+- ``MATH_BACKTEST_POSTGRES_DSN``: job-state database when the state is
+  ``postgres`` (needs the ``backtest-postgres`` extra).
+- ``MATH_BACKTEST_HISTORY_DIR``: market-history documents (default
+  ``<root>/history``).
+- ``MATH_BACKTEST_NODE_ID``: this node's id for job placement and fencing.
 
 Run: ``python -m math_backtest worker`` or enqueue with
 ``python -m math_backtest enqueue SYMBOL STRATEGY_ID VERSION``.
 """
 from __future__ import annotations
 
-import asyncio
+import json
 import os
 from pathlib import Path
 
 from .engine.executor import execute_strategy
 from .engine.jobs import Job, JobState
 from .engine.scheduler import Scheduler
-from .market_store import load_from_grid
+from .market_store import load_market_history
 from .persistence.result_store import ResultStore
 from .persistence.sqlite_state_store import SQLiteStateStore
 from .runtime.lifecycle import Lifecycle
@@ -50,25 +60,33 @@ def results_path(root):
     return Path(root) / "results" / "research_results.sqlite3"
 
 
-class GridBacktestExecutor:
-    """Runs one backtest job on Grid's stored history (called in worker threads)."""
+def history_file(history_dir, symbol):
+    if not isinstance(symbol, str) or not symbol.isalnum():
+        raise ValueError(f"invalid symbol {symbol!r}")
+    return Path(history_dir) / f"{symbol}.json"
 
-    def __init__(self, dsn, registry, results, *, load=None, now_ms=None):
-        self.dsn = dsn
+
+class BacktestExecutor:
+    """Runs one backtest job on supplied market history (called in worker threads).
+
+    ``history_dir`` holds ``<SYMBOL>.json`` market-history documents used when
+    no ``load`` callable is given. (Grid's ``GridBacktestExecutor`` took a
+    PostgreSQL DSN of Grid's database in this position.)
+    """
+
+    def __init__(self, history_dir, registry, results, *, load=None, now_ms=None):
+        self.history_dir = history_dir
         self.registry = registry
         self.results = Path(results)
         self.load = load or self._load
         self.now_ms = now_ms
 
     def _load(self, symbol, start_ms, end_ms):
-        async def run():
-            import asyncpg
-            con = await asyncpg.connect(self.dsn)
-            try:
-                return await load_from_grid(con, symbol, start_ms, end_ms)
-            finally:
-                await con.close()
-        return asyncio.run(run())
+        with open(history_file(self.history_dir, symbol), encoding="utf-8") as handle:
+            history = json.load(handle)
+        if history.get("symbol") != symbol:
+            raise ValueError(f"history file does not belong to {symbol}")
+        return load_market_history(history, start_ms=start_ms, end_ms=end_ms)
 
     def definition(self, job):
         for item in self.registry.discover():
@@ -91,19 +109,25 @@ class GridBacktestExecutor:
         return result
 
 
+# Name kept for callers relocated from Grid (``grid.backtest.service``).
+GridBacktestExecutor = BacktestExecutor
+
+
 def open_state(root, dsn=None, kind=None):
-    kind = kind or os.environ.get("GRID_BACKTEST_STATE", "sqlite")
+    kind = kind or os.environ.get("MATH_BACKTEST_STATE", "sqlite")
     if kind == "postgres":
         from .persistence.postgres_state_store import PostgresStateStore
-        return PostgresStateStore.connect(dsn or os.environ["POSTGRES_DSN"])
+        return PostgresStateStore.connect(dsn or os.environ["MATH_BACKTEST_POSTGRES_DSN"])
     Path(root).mkdir(parents=True, exist_ok=True)
     return SQLiteStateStore.open(Path(root) / "state.sqlite3")
 
 
-def build_worker(root, dsn, *, registry=None, state=None, node_id=None, executor=None):
+def build_worker(root, dsn, *, registry=None, state=None, node_id=None, executor=None, history_dir=None):
+    """``dsn`` is the job-state database (only used when the state is ``postgres``)."""
     root = Path(root)
     state = state or open_state(root, dsn)
-    executor = executor or GridBacktestExecutor(dsn, registry or default_registry(), results_path(root))
+    history_dir = history_dir or os.environ.get("MATH_BACKTEST_HISTORY_DIR") or root / "history"
+    executor = executor or BacktestExecutor(history_dir, registry or default_registry(), results_path(root))
     logger = build_logger(root / "logs" / "worker.jsonl", "math_backtest.worker")
     return WorkerRuntime(state, Scheduler(state), executor, Lifecycle(), logger,
                          lambda: snapshot(root), node_id=node_id, execution_mode="thread",

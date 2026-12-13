@@ -1,39 +1,28 @@
+"""Strategy contracts for backtests: reuses Math's single strategy contract.
+
+Relocated from Grid ``grid/backtest/strategies/base.py``. That module defined
+its own ``DataRequirement``/``StrategyDefinition``/``strategy_fingerprint``,
+which duplicated ``math_paper.contracts`` (already ported to Math from
+Strattester ``strattester/strategies/base.py``). Math keeps one implementation:
+the names below are the ``math_paper.contracts`` objects.
+
+Differences versus the Grid copy (all stricter, none relaxing):
+
+* ``DataRequirement.dataset`` is normalized to the plain dataset name
+  (``'candles'``) instead of ``DatasetKind``; ``DatasetKind`` members are
+  accepted on input. Unknown datasets, empty timeframes and non-bool
+  ``required`` are refused.
+* ``strategy_fingerprint`` is ``math.paper.implementation.v1`` (canonical
+  evidence encoding) and refuses implementations whose source is unavailable;
+  fingerprints therefore differ from those Grid stored for the same strategy.
+"""
 from __future__ import annotations
-from dataclasses import dataclass
-from hashlib import sha256
-import json
-import inspect
-from typing import Protocol
+
+import inspect  # noqa: F401  (tests patch ``base.inspect.getsource``)
+
+from math_paper.contracts import (DataRequirement, Strategy, StrategyDefinition,
+                                  strategy_fingerprint, strategy_identity)
 from math_backtest.datasets import DatasetKind
 
-@dataclass(frozen=True)
-class DataRequirement:
-    dataset:DatasetKind|str
-    timeframes:tuple[str,...]=()
-    required:bool=True
-    def __post_init__(self):
-        if isinstance(self.dataset,str):
-            object.__setattr__(self,'dataset',DatasetKind(self.dataset))
-
-@dataclass(frozen=True)
-class StrategyDefinition:
-    id:str
-    version:str
-    requirements:tuple[DataRequirement,...]
-    implementation:type
-    enabled:bool=True
-    feature_versions:tuple[str,...]=()
-
-def strategy_fingerprint(d:StrategyDefinition)->str:
-    try:
-        source=inspect.getsource(d.implementation)
-    except (OSError,TypeError):
-        source=f'{d.implementation.__module__}.{d.implementation.__qualname__}'
-    payload={'id':d.id,'version':d.version,'requirements':[(r.dataset.value,r.timeframes,r.required) for r in d.requirements],'impl':f'{d.implementation.__module__}.{d.implementation.__qualname__}','source_sha256':sha256(source.encode()).hexdigest(),'feature_versions':d.feature_versions}
-    return sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
-
-class Strategy(Protocol):
-    id:str
-    version:str
-    requirements:tuple[DataRequirement,...]
-    def run(self,candles,checkpoint=None): ...
+__all__ = ['DataRequirement', 'DatasetKind', 'Strategy', 'StrategyDefinition',
+           'strategy_fingerprint', 'strategy_identity']

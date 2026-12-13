@@ -1,5 +1,8 @@
-"""Strategy backtesting and research (formerly the Strattester module).
+"""Strategy backtesting and research (formerly Strattester, then Grid ``grid/backtest``).
 
-History comes from Grid's own tables (``market_store``); jobs run in
-``service``; results are served by ``/market/v1/research``.
+Relocated to Math by owner decisions D3/D7 (see
+docs/backtest-relocation-20261213/README.md). History is supplied as
+``math.backtest.market-history.v1`` records (``market_store``); jobs run in
+``service``; job state is SQLite (stdlib) or PostgreSQL (optional extra
+``backtest-postgres``, table ``math_backtest_jobs``).
 """
