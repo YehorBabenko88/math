@@ -3,6 +3,7 @@
 Self-contained: bundles are built by the small spec writer below (not by UNI
 code), from the contract in UNI docs/donor-retirement/meta-export-v1.md.
 """
+from contextlib import closing
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -135,7 +136,7 @@ class MetaProfilesIngestTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), code)
 
     def store_rows(self):
-        with sqlite3.connect(self.store) as connection:
+        with closing(sqlite3.connect(self.store)) as connection:
             return (connection.execute("SELECT row_json FROM profiles ORDER BY 1").fetchall(),
                     connection.execute("SELECT manifest_sha256 FROM imports").fetchall())
 
@@ -162,7 +163,7 @@ class MetaProfilesIngestTests(unittest.TestCase):
 
     def test_numerics_stay_exact_decimal_strings(self):
         ingest_bundle(self.bundle, self.store)
-        with sqlite3.connect(self.store) as connection:
+        with closing(sqlite3.connect(self.store)) as connection:
             values = connection.execute(
                 "SELECT poc, volume, typeof(poc), profile FROM profiles "
                 "WHERE symbol='BTCUSDT' ORDER BY start_ts").fetchall()
@@ -313,11 +314,18 @@ class MetaProfilesIngestTests(unittest.TestCase):
         self.assertCode("UNEXPECTED_BUNDLE_FILE:tables/math/notes.txt", verify_bundle,
                         self.bundle)
         (self.bundle / "tables/math/notes.txt").unlink()
-        os.symlink(self.tmp / "elsewhere", self.bundle / "tables/link")
-        self.assertCode("SYMLINK_IN_BUNDLE", verify_bundle, self.bundle)
-        (self.bundle / "tables/link").unlink()
         (self.bundle / "tables/math/profiles.jsonl").unlink()
         self.assertCode("TABLE_FILE_MISSING:profiles", verify_bundle, self.bundle)
+
+    def test_symlink_bundle_fixtures_are_refused(self):
+        try:
+            os.symlink(self.tmp / "elsewhere", self.bundle / "tables/link")
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink fixture unavailable: WinError 1314')
+            raise
+        self.assertCode("SYMLINK_IN_BUNDLE", verify_bundle, self.bundle)
+        (self.bundle / "tables/link").unlink()
         os.symlink(self.bundle, self.tmp / "bundle-link")
         self.assertCode("BUNDLE_NOT_A_DIRECTORY", verify_bundle, self.tmp / "bundle-link")
 
@@ -420,3 +428,57 @@ class MetaProfilesIngestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewManifestTypeTests(unittest.TestCase):
+    setUp = MetaProfilesIngestTests.setUp
+    assertCode = MetaProfilesIngestTests.assertCode
+    def test_review_manifest_bool_and_integer_are_distinct(self):
+        manifest = manifest_of(self.bundle)
+        manifest['execution_authority'] = 0
+        write_manifest(self.bundle, manifest)
+        self.assertCode('MANIFEST_MAPPING_MISMATCH', verify_bundle, self.bundle)
+
+
+class ReviewStoredIntegrityTests(unittest.TestCase):
+    setUp = MetaProfilesIngestTests.setUp
+
+    def test_review_retry_refuses_deleted_stored_profile(self):
+        ingest_bundle(self.bundle, self.store)
+        with closing(sqlite3.connect(self.store)) as db:
+            db.execute("BEGIN")
+            db.execute("DELETE FROM profiles WHERE symbol='ETHUSDT'")
+            db.commit()
+        with self.assertRaises(MetaBundleError):
+            ingest_bundle(self.bundle, self.store)
+
+    def test_review_receipts_refuse_changed_stored_projection(self):
+        ingest_bundle(self.bundle, self.store)
+        with closing(sqlite3.connect(self.store)) as db:
+            db.execute("BEGIN")
+            db.execute("UPDATE profiles SET volume='999' WHERE symbol='ETHUSDT'")
+            db.commit()
+        with self.assertRaises(MetaBundleError):
+            store_receipts(self.store)
+
+
+class ReviewConnectionLifetimeTests(unittest.TestCase):
+    setUp = MetaProfilesIngestTests.setUp
+
+    def test_review_all_production_connections_are_closed(self):
+        original = ingest._connect
+        opened = []
+        def tracked(path):
+            db = original(path)
+            opened.append(db)
+            return db
+        ingest._connect = tracked
+        self.addCleanup(setattr, ingest, '_connect', original)
+        ingest_bundle(self.bundle, self.store)
+        ingest_bundle(self.bundle, self.store)
+        store_receipts(self.store)
+        load_imported_profiles(self.store)
+        self.assertEqual(len(opened), 4)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute('SELECT 1')

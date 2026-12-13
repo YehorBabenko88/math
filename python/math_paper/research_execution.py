@@ -78,6 +78,10 @@ def _lookback_ms(req):
 def requirement_window(req, start, end, timeframe, closed_before_ms=None):
     """Align to the bar grid, clip to closed bars and bound by declared lookback."""
     step = step_ms(timeframe)
+    if any(type(x) is not int or not 0 <= x <= 2**53-1 for x in (start, end, closed_before_ms) if x is not None):
+        raise ValueError('invalid research window clock')
+    if start is not None and end is not None and start > end:
+        raise ValueError('invalid research window bounds')
     if start is not None:
         start = ((start + step - 1) // step) * step
     if end is not None:

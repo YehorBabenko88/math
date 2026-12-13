@@ -3,11 +3,10 @@
 Provenance: donor YehorBabenko88/strattester, branch feat/research-e2e-cli
 (head b610591), path strattester/ml/market_features.py, blob
 36ec9b7726afce5e93b5dcfdadb92f04bea66c8c (functions attach_external_series,
-attach_live_microstructure). Donor float semantics are preserved exactly.
+attach_live_microstructure). Numerical formulas are retained; Math validates finite values and explicit clocks.
 
 Adaptation: rows are Math ``research_ml.FeatureRow`` records; the donor's
-``known_at`` is Math's ``decision_ms`` (the instant the decision is taken, at
-or after which an observation must already be known). Values are returned as
+``known_at`` and explicit ``maturity_ms`` must both precede Math ``decision_ms``. Values are returned as
 a read-only mapping like ``research_ml.build_feature_rows``. Observations are
 caller-supplied (Grid history via the versioned adapter); nothing here reads
 a market store or exchange.
@@ -18,71 +17,136 @@ different, declared-availability contracts); see the triage owner decision.
 """
 from dataclasses import replace
 from types import MappingProxyType
+import math
 
 from research_ml import FeatureRow
 
 
-def _known(row):
-    if type(row) is not FeatureRow:
-        raise ValueError('ML_FEATURE_ROW')
-    return int(row.decision_ms)
+def _clock(value):
+    if type(value) is not int or not 0 <= value <= 2**53-1:
+        raise ValueError('ML_OBSERVATION_CLOCK')
+    return value
+
+
+def _number(value):
+    if type(value) not in (int, float) or not abs(value) <= 1e100 or not math.isfinite(value):
+        raise ValueError('ML_OBSERVATION_NUMBER')
+    return float(value)
+
+
+def _value(observation, key, default=0.):
+    return _number(observation.get(key, default))
+
+
+def _rows(rows):
+    rows = tuple(rows)
+    previous = -1
+    for row in rows:
+        if type(row) is not FeatureRow:
+            raise ValueError('ML_FEATURE_ROW')
+        decision, available, maturity = map(_clock, (row.decision_ms, row.feature_available_hi_ms, row.feature_maturity_ms))
+        if decision <= previous or max(available, maturity) >= decision:
+            raise ValueError('ML_FEATURE_CLOCK')
+        previous = decision
+        _freeze(row.values)
+    return rows
+
+
+def _observations(observations):
+    out = []
+    for observation in observations:
+        if type(observation) is not dict or 'known_at' not in observation or 'maturity_ms' not in observation:
+            raise ValueError('ML_OBSERVATION_CLOCK_REQUIRED')
+        item = dict(observation)
+        _clock(item['known_at']); _clock(item['maturity_ms'])
+        for key in ('t', 'open_time', 'funding_time'):
+            if key in item and _clock(item[key]) > min(item['known_at'], item['maturity_ms']):
+                raise ValueError('ML_OBSERVATION_EVENT_ORDER')
+        out.append(item)
+    return sorted(out, key=lambda x: (x['known_at'], x['maturity_ms']))
 
 
 def _freeze(values):
-    return MappingProxyType(dict(values))
+    return MappingProxyType({key: _number(value) for key, value in values.items()})
+
+
+def _attached(row, values, dependencies):
+    return replace(row, values=_freeze(values),
+                   feature_available_hi_ms=max([row.feature_available_hi_ms]+[x['known_at'] for x in dependencies]),
+                   feature_maturity_ms=max([row.feature_maturity_ms]+[x['maturity_ms'] for x in dependencies]))
 
 
 def attach_external_series(rows, *, open_interest=(), long_short_ratio=(), funding=(),
                            open_interest_bar_ms=300_000, long_short_bar_ms=300_000):
-    """Attach latest open interest, long/short ratio and funding known by each row."""
-    oi = sorted((dict(x) for x in open_interest), key=lambda x: int(x.get('t', x.get('open_time', 0))))
-    ls = sorted((dict(x) for x in long_short_ratio), key=lambda x: int(x.get('t', x.get('open_time', 0))))
-    fd = sorted((dict(x) for x in funding), key=lambda x: int(x.get('t', x.get('funding_time', 0))))
+    """Attach caller-declared observations with explicit known_at and maturity_ms.
+
+    Both dependency clocks must strictly precede the Math decision. Bar durations
+    are checked configuration only; they never substitute for declared clocks.
+    """
+    if _clock(open_interest_bar_ms) == 0 or _clock(long_short_bar_ms) == 0:
+        raise ValueError('ML_OBSERVATION_DURATION')
+    series = [_observations(x) for x in (open_interest, long_short_ratio, funding)]
+    # Validate all supplied values, including observations outside this slice.
+    for observations, key in zip(series, ('value', 'long_short_ratio', 'rate')):
+        for item in observations:
+            if key not in item: raise ValueError('ML_OBSERVATION_VALUE_REQUIRED')
+            value = _value(item, key)
+            if key != 'rate' and value < 0: raise ValueError('ML_OBSERVATION_NUMBER')
     out = []
-    for row in rows:
-        known = _known(row); values = dict(row.values)
-        prior_oi = [x for x in oi if int(x.get('known_at', int(x.get('t', x.get('open_time', 0))) + open_interest_bar_ms)) <= known]
-        if prior_oi:
-            cur = float(prior_oi[-1].get('value', 0.0)); prev = float(prior_oi[-2].get('value', cur)) if len(prior_oi) > 1 else cur
+    for row in _rows(rows):
+        values = dict(row.values); dependencies = []
+        oi, ls, fd = [[x for x in observations if max(x['known_at'], x['maturity_ms']) < row.decision_ms]
+                      for observations in series]
+        if oi:
+            cur = _value(oi[-1], 'value'); prev = _value(oi[-2], 'value') if len(oi)>1 else cur
             values['open_interest'] = cur
-            values['open_interest_change'] = cur / prev - 1.0 if prev else 0.0
-        prior_ls = [x for x in ls if int(x.get('known_at', int(x.get('t', x.get('open_time', 0))) + long_short_bar_ms)) <= known]
-        if prior_ls:
-            values['long_short_ratio'] = float(prior_ls[-1].get('long_short_ratio', 0.0) or 0.0)
-        prior_fd = [x for x in fd if int(x.get('known_at', x.get('t', x.get('funding_time', 0)))) <= known]
-        if prior_fd:
-            values['funding_rate'] = float(prior_fd[-1].get('rate', 0.0))
-        out.append(replace(row, values=_freeze(values)))
+            values['open_interest_change'] = cur / prev - 1. if prev else 0.
+            dependencies.extend(oi[-2:])
+        if ls:
+            values['long_short_ratio'] = _value(ls[-1], 'long_short_ratio'); dependencies.append(ls[-1])
+        if fd:
+            values['funding_rate'] = _value(fd[-1], 'rate'); dependencies.append(fd[-1])
+        out.append(_attached(row, values, dependencies))
     return tuple(out)
 
 
 def attach_live_microstructure(rows, snapshots=(), *, max_age_ms=15000):
     """Attach only snapshots known by row. Missing/stale data are explicit, never silently zero-valued."""
-    snaps = sorted((dict(x) for x in snapshots), key=lambda x: int(x.get('known_at', x.get('t', 0))))
+    snaps = _observations(snapshots)
+    _clock(max_age_ms)
+    for snapshot in snaps:
+        for key, value in snapshot.items():
+            if key in ('book_reset', 'book_gap', 'trade_gap'):
+                if type(value) is not bool: raise ValueError('ML_OBSERVATION_FLAG')
+            elif key not in ('known_at', 'maturity_ms', 't', 'open_time', 'funding_time'):
+                if _number(value) < 0: raise ValueError('ML_OBSERVATION_NUMBER')
     out = []; j = -1
 
     def ratio(a, b): return a / b if b else 0.0
 
     def imb(a, b): return ratio(a - b, a + b)
-    for row in rows:
-        known = _known(row)
-        while j + 1 < len(snaps) and int(snaps[j + 1].get('known_at', snaps[j + 1].get('t', 0))) <= known: j += 1
+    for row in _rows(rows):
+        known = row.decision_ms
+        while j + 1 < len(snaps) and snaps[j + 1]['known_at'] < known: j += 1
         values = dict(row.values)
-        if j < 0:
+        eligible = [x for x in snaps[:j+1] if x['maturity_ms'] < known]
+        dependencies = []
+        if not eligible:
             values.update({'micro_available': 0.0, 'micro_stale': 0.0, 'micro_age_ms': -1.0})
         else:
-            s = snaps[j]; sk = int(s.get('known_at', s.get('t', 0))); age = known - sk
-            if age > int(max_age_ms):
+            s = eligible[-1]; sk = s['known_at']; age = known - sk
+            dependencies = [s]
+            if age > max_age_ms:
                 values.update({'micro_available': 0.0, 'micro_stale': 1.0, 'micro_age_ms': float(age)})
             else:
-                bid = float(s.get('bid', 0)); ask = float(s.get('ask', 0)); mid = (bid + ask) / 2 if bid and ask else 0.0
-                b1 = float(s.get('bid_depth_1', 0)); a1 = float(s.get('ask_depth_1', 0))
-                b5 = float(s.get('bid_depth_5', 0)); a5 = float(s.get('ask_depth_5', 0))
-                b25 = float(s.get('bid_depth_25', 0)); a25 = float(s.get('ask_depth_25', 0))
-                buy = float(s.get('buy_volume', 0)); sell = float(s.get('sell_volume', 0)); total = buy + sell
-                lb = float(s.get('large_buy_volume', 0)); lsv = float(s.get('large_sell_volume', 0)); large = lb + lsv
-                addb = float(s.get('added_bid', 0)); adda = float(s.get('added_ask', 0))
-                remb = float(s.get('removed_bid', 0)); rema = float(s.get('removed_ask', 0))
+                bid = _value(s, 'bid'); ask = _value(s, 'ask'); mid = (bid + ask) / 2 if bid and ask else 0.0
+                b1 = _value(s, 'bid_depth_1'); a1 = _value(s, 'ask_depth_1')
+                b5 = _value(s, 'bid_depth_5'); a5 = _value(s, 'ask_depth_5')
+                b25 = _value(s, 'bid_depth_25'); a25 = _value(s, 'ask_depth_25')
+                buy = _value(s, 'buy_volume'); sell = _value(s, 'sell_volume'); total = buy + sell
+                lb = _value(s, 'large_buy_volume'); lsv = _value(s, 'large_sell_volume'); large = lb + lsv
+                addb = _value(s, 'added_bid'); adda = _value(s, 'added_ask')
+                remb = _value(s, 'removed_bid'); rema = _value(s, 'removed_ask')
                 values.update({
                     'micro_available': 1.0, 'micro_stale': 0.0, 'micro_age_ms': float(age),
                     'micro_book_reset': float(bool(s.get('book_reset', False))),
@@ -92,7 +156,7 @@ def attach_live_microstructure(rows, snapshots=(), *, max_age_ms=15000):
                     'micro_depth_imbalance_1': imb(b1, a1), 'micro_depth_imbalance_5': imb(b5, a5),
                     'micro_depth_imbalance_25': imb(b25, a25),
                     'micro_trade_delta': buy - sell, 'micro_trade_imbalance': ratio(buy - sell, total),
-                    'micro_trade_count': float(s.get('trade_count', 0)),
+                    'micro_trade_count': _value(s, 'trade_count'),
                     'micro_large_trade_share': ratio(large, total),
                     'micro_large_trade_imbalance': ratio(lb - lsv, large),
                     'micro_added_liquidity_imbalance': imb(addb, adda),
@@ -106,5 +170,5 @@ def attach_live_microstructure(rows, snapshots=(), *, max_age_ms=15000):
                     values['micro_microprice_vs_mid'] = ratio(mp - mid, mid)
                 else:
                     values['micro_microprice_vs_mid'] = 0.0
-        out.append(replace(row, values=_freeze(values)))
+        out.append(_attached(row, values, dependencies))
     return tuple(out)

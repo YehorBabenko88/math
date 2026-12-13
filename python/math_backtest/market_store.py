@@ -165,7 +165,7 @@ def _num(value, field):
         raise MarketHistoryError("INVALID_NUMBER", field)
     try:
         out = float(value)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise MarketHistoryError("INVALID_NUMBER", field) from exc
     if not math.isfinite(out):
         raise MarketHistoryError("NONFINITE_NUMBER", field)
@@ -186,6 +186,12 @@ def _rows(history, section, start_ms, end_ms, *, minute):
     for row in rows:
         if not isinstance(row, dict):
             raise MarketHistoryError("INVALID_ROW", section)
+        allowed = {'candles_1m': {'open_time','open','high','low','close','volume','turnover'},
+                   'trade_aggregates_1m': {'open_time','buy_volume','sell_volume','trade_count'},
+                   'derivatives': {'open_time',*_DERIVATIVE_FIELDS}}[section]
+        extra=set(row)-allowed
+        if extra:
+            raise MarketHistoryError("UNKNOWN_FIELD", ",".join(sorted(map(str,extra))))
         t = _int(row.get("open_time"), "INVALID_OPEN_TIME")
         if minute and t % MINUTE_MS:
             raise MarketHistoryError("OFF_GRID_OPEN_TIME", f"{section} {t}")
@@ -221,15 +227,18 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
     hi = _int(history.get("end_ms"), "INVALID_WINDOW")
     if hi < lo:
         raise MarketHistoryError("INVALID_WINDOW", "end_ms precedes start_ms")
+    if start_ms is not None:
+        _int(start_ms,"INVALID_WINDOW")
+    if end_ms is not None:
+        _int(end_ms,"INVALID_WINDOW")
     if start_ms is not None and end_ms is not None and end_ms < start_ms:
-        raise ValueError("end_ms precedes start_ms")
+        raise MarketHistoryError("INVALID_WINDOW","end_ms precedes start_ms")
     store = store or MemoryMarketStore()
     candles = []
     for t, r in _rows(history, "candles_1m", start_ms, end_ms, minute=True):
         candles.append(Candle(symbol, "1m", t, _num(r.get("open"), "open"), _num(r.get("high"), "high"),
                               _num(r.get("low"), "low"), _num(r.get("close"), "close"),
                               _num(r.get("volume"), "volume"), _opt(r.get("turnover"), "turnover")))
-    store.add_candles(candles)
     aggregates = []
     for t, r in _rows(history, "trade_aggregates_1m", start_ms, end_ms, minute=True):
         buy, sell = _num(r.get("buy_volume"), "buy_volume"), _num(r.get("sell_volume"), "sell_volume")
@@ -239,7 +248,6 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
         aggregates.append({"open_time": t, "buy_volume": buy, "sell_volume": sell,
                            "delta": buy - sell, "turnover": None, "trade_count": count,
                            "vwap": None, "max_trade": None})
-    store.add_rows(symbol, "public_trade_aggregates", aggregates)
     series = {"mark_price": [], "index_price": [], "open_interest": [], "funding": [],
               "premium_index": [], "long_short_ratio": []}
     for t, r in _rows(history, "derivatives", start_ms, end_ms, minute=False):
@@ -257,6 +265,10 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
                                 ("open_interest", "open_interest"), ("funding", "funding_rate")):
             if r.get(column) is not None:
                 series[dataset].append({"open_time": t, "value": _num(r[column], column)})
+    # Validate the entire document before changing the caller's store. A bad
+    # derivative or aggregate must not leave otherwise valid candles behind.
+    store.add_candles(candles)
+    store.add_rows(symbol, "public_trade_aggregates", aggregates)
     for dataset, rows in series.items():
         store.add_rows(symbol, dataset, rows)
     return store
