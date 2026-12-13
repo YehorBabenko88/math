@@ -3,3 +3,9 @@
 /sql/*.sql -text
 package-lock.json -text
 /scripts/runtime-smoke/* -text
+
+/python/math_research/** -text
+
+/tests/donor_research/** -text
+
+/tests/test_donor_research_port.py -text
