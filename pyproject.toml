@@ -40,5 +40,6 @@ py-modules = [
   "numerical_sdk",
   "orderflow_metrics",
   "research_ml",
+  "research_ml_market_features",
   "structural_diagnostics",
 ]
