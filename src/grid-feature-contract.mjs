@@ -1,9 +1,13 @@
 // Strict Grid provenance v1.1 to Math feature input boundary.
 // No attestation, derivation or synthetic substitution. Never returns trading authority.
+// Producers: 'bybit-cluster-grid' is the market_data owner after donor dissolution
+// (Grid grid/provenance.py emits api 1.1 with this producer id). 'strattester' is
+// retained read-only for replay of historical handoffs produced before retirement.
+export const GRID_FEATURE_PRODUCERS=Object.freeze(['bybit-cluster-grid','strattester']);
 export function inspectGridFeatureHandoff(handoff, featureRows, trustedReceipt=false) {
  const blocked=(reason)=>({status:'BLOCKED',reason,rows:[],provenance:'NOT_VERIFIED',trading:'DISABLED',admission:'BLOCKED'});
  if(!handoff||typeof handoff!=='object'||handoff.api_version?.major!==1||handoff.api_version?.minor!==1||
-    handoff.producer!=='strattester'||handoff.mode!=='HISTORICAL'||handoff.execution_authority!==false)
+    !GRID_FEATURE_PRODUCERS.includes(handoff.producer)||handoff.mode!=='HISTORICAL'||handoff.execution_authority!==false)
   return blocked('INVALID_HANDOFF');
  if(!trustedReceipt) return blocked('SOURCE_PROVENANCE_UNATTESTED');
  // A caller assertion alone is not attestation: this boolean is permitted only for
