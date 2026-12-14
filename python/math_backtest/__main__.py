@@ -1,4 +1,4 @@
-"""``python -m math_backtest``: backtest worker, job enqueue and the Grid job entry point.
+"""``python -m math_backtest``: single Grid-scheduled backtest job entry point.
 
 ``run-job`` (contract ``math.backtest.job.v1`` -> ``math.backtest.result.v1``,
 see ``math_backtest.contract``)::
@@ -130,32 +130,12 @@ def run_job(request_path, history_dir, result_path):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m math_backtest")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("worker", help="claim and run backtest jobs")
-    q = sub.add_parser("enqueue", help="queue a backtest job")
-    q.add_argument("symbol")
-    q.add_argument("strategy_id")
-    q.add_argument("strategy_version")
     r = sub.add_parser("run-job", help="run one math.backtest.job.v1 request (Grid job math.backtest.v1)")
     r.add_argument("--request", required=True)
     r.add_argument("--history-dir", required=True)
     r.add_argument("--result", required=True)
     args = parser.parse_args(argv)
-    if args.command == "run-job":
-        return run_job(args.request, args.history_dir, args.result)
-    from .service import build_worker, enqueue, open_state
-    root = os.environ.get("MATH_BACKTEST_ROOT", "backtest")
-    dsn = os.environ.get("MATH_BACKTEST_POSTGRES_DSN")
-    if args.command == "enqueue":
-        state = open_state(root, dsn)
-        try:
-            print(enqueue(state, args.symbol, args.strategy_id, args.strategy_version).id)
-        finally:
-            state.close()
-        return 0
-    if os.environ.get("MATH_BACKTEST_STATE") == "postgres" and not dsn:
-        print("MATH_BACKTEST_POSTGRES_DSN is required for postgres state", file=sys.stderr)
-        return 2
-    return build_worker(root, dsn, node_id=os.environ.get("MATH_BACKTEST_NODE_ID")).run()
+    return run_job(args.request, args.history_dir, args.result)
 
 
 if __name__ == "__main__":
