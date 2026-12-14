@@ -13,11 +13,14 @@ class ConditionalMarkov:
             s=r.get(state_key)
             if not s:continue
             sym=str(r.get("symbol","*"));setup=str(r.get("setup_type","*"))
-            for key in (("*","*"),(sym,"*"),("*",setup),(sym,setup)):
+            for key in dict.fromkeys((("*","*"),(sym,"*"),("*",setup),(sym,setup))):
                 buckets[key].append(s)
+        # Refit replaces the previous fold, including scopes no longer present.
+        models={};sizes={}
         for key,states in buckets.items():
-            self.models[key]=MarkovRegimeModel(self.alpha).fit(states)
-            self.sizes[key]=max(0,len(states)-1)
+            models[key]=MarkovRegimeModel(self.alpha).fit(states)
+            sizes[key]=max(0,len(states)-1)
+        self.models,self.sizes=models,sizes
         return self
     def _key(self,symbol,setup):
         for key in ((str(symbol),str(setup)),(str(symbol),"*"),("*",str(setup)),("*","*")):

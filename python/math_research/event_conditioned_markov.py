@@ -11,7 +11,7 @@ class EventConditionedMarkov:
             if not a or not b:continue
             sym=str(r.get("symbol","*"));setup=str(r.get("setup_type","*"))
             self.states.update((a,b))
-            for key in ((sym,setup,a),(sym,"*",a),("*",setup,a),("*","*",a)):
+            for key in dict.fromkeys(((sym,setup,a),(sym,"*",a),("*",setup,a),("*","*",a))):
                 self.counts[key][b]+=1;self.totals[key]+=1
         return self
     def _key(self,symbol,setup,state):

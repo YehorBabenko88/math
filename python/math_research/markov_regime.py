@@ -13,6 +13,8 @@ class MarkovRegimeModel:
         if not states:return {}
         row=self.counts.get(state,{})
         den=sum(row.values())+self.alpha*len(states)
+        # An unsmoothed row with no outgoing observations has no estimate.
+        if den==0:return {}
         return {s:(row.get(s,0)+self.alpha)/den for s in states}
     def transition_probability(self,a,b):
         return self.probabilities(a).get(b,0.0)
