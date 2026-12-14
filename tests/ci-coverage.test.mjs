@@ -10,6 +10,7 @@ const excluded = "github.head_ref != 'fix/walk-forward-forecast-guard' && github
 const matrixGuard = '    if: ${{ '+excluded+' }}';
 const aggregateGuard = '    if: ${{ (always()) && '+excluded+' }}';
 function assertAggregateContract(sql){
+ sql=sql.replace(/\r\n/g,'\n'); // YAML semantics are independent of checkout line endings.
  const matrix = sql.split('  postgres-integration:\n')[1]?.split('  full-ci-coverage:\n')[0];
  const aggregate = sql.split('  full-ci-coverage:\n')[1];
  assert.ok(matrix && aggregate, 'both mandatory jobs must exist');
@@ -25,6 +26,7 @@ function assertAggregateContract(sql){
 test('aggregate contract rejects broadened synthetic exclusion, missing always, weakened result and missing matrix cell',async()=>{
  const sql=await readFile(new URL('../.github/workflows/postgres-integration.yml',import.meta.url),'utf8');
  assertAggregateContract(sql);
+ assertAggregateContract(sql.replace(/\r?\n/g,'\r\n'));
  for(const mutated of [
   sql.replace(aggregateGuard,aggregateGuard.replace(' && ',' || ')),
   sql.replace(aggregateGuard,matrixGuard),
