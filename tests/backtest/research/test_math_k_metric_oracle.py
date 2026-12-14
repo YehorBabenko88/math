@@ -66,3 +66,62 @@ def test_drawdown_exhaustive_short_paths():
             if actual != expected:
                 mismatches.append((nets, expected, actual))
     assert not mismatches, (len(mismatches), mismatches[:5])
+
+
+@pytest.mark.parametrize('bad', [float('nan'), inf, -inf],
+                         ids=['nan', 'positive-inf', 'negative-inf'])
+def test_nonfinite_net_refused(bad):
+    # Proposed fail-closed numeric boundary; exception mapping belongs to owner.
+    with pytest.raises((ValueError, OverflowError)):
+        evaluate_trades(_rows([bad]))
+
+
+@pytest.mark.parametrize('field', ['gross_pnl', 'fees', 'metadata'])
+def test_nonfinite_auxiliary_refused(field):
+    rows = _rows([1.0])
+    setattr(rows[0], field, {'mae': float('nan')} if field == 'metadata' else float('nan'))
+    with pytest.raises((ValueError, OverflowError)):
+        evaluate_trades(rows)
+
+
+def test_profit_factor_finite_denominator_overflow_refused():
+    with pytest.raises((ValueError, OverflowError)):
+        evaluate_trades(_rows([1e308, -1e-308]))
+
+
+def test_profit_factor_rounded_once():
+    nets = [639.4628557780379, 25.10825414714467,
+            -275.10181543728237, -223.28841707500786]
+    q = list(map(Fraction, nets))
+    expected = float(sum(x for x in q if x > 0) / -sum(x for x in q if x < 0))
+    assert evaluate_trades(_rows(nets)).profit_factor == expected
+
+
+def test_representable_total_after_intermediate_overflow():
+    from sys import float_info
+
+    m = float_info.max
+    metrics = evaluate_trades(_rows([m, m, -m]))
+    assert metrics.net_pnl == metrics.gross_pnl == m
+    assert metrics.profit_factor == 2.0
+    assert metrics.max_drawdown == m
+
+
+def test_unrepresentable_total_refused():
+    from sys import float_info
+
+    with pytest.raises((ValueError, OverflowError)):
+        evaluate_trades(_rows([float_info.max, float_info.max]))
+
+
+def test_subnormal_drawdown_and_no_loss_sentinel():
+    assert evaluate_trades(_rows([5e-324, -5e-324])).max_drawdown == 5e-324
+    assert evaluate_trades(_rows([1.0])).profit_factor == inf
+
+
+def test_long_repeated_path_exact_drawdown():
+    # Linear-size input, no wall-clock threshold in portable CI.
+    nets = [1e16, -1., -1., -1e16, 1., 2.] * 2000
+    metrics = evaluate_trades(_rows(nets))
+    assert metrics.max_drawdown == 10000000000000002.0
+    assert metrics.net_pnl == 2000.0
