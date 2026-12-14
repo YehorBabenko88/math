@@ -1,10 +1,10 @@
-// One authoritative, unfiltered inventory; no shell expansion or optional DB/PDF skips.
+// The hosted jobs partition the inventory by OS. Local qualification still runs it all.
 import {spawn,spawnSync} from 'node:child_process';
 import {readdir} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-export async function runStrictTests({files,quiet=false,env=process.env}){
+export async function runStrictTests({files,quiet=false,env=process.env,expectedTests}){
  if(!Array.isArray(files)||!files.length)throw Error('Nonempty test inventory required');
  if(/--test(?:\b|[-=])/.test(env.NODE_OPTIONS??''))throw Error('Test filters are forbidden');
  // Fixture suites invoked by our own tests need a fresh test-runner context.
@@ -18,7 +18,9 @@ export async function runStrictTests({files,quiet=false,env=process.env}){
    // Require the runner's final root summary, not a successful exit alone.
    const match=tail.match(/\n# tests (\d+)\r?\n# suites (\d+)\r?\n# pass (\d+)\r?\n# fail (\d+)\r?\n# cancelled (\d+)\r?\n# skipped (\d+)\r?\n# todo (\d+)\r?\n# duration_ms [\d.]+\s*$/);
    const summary=match?Object.fromEntries(['tests','suites','pass','fail','cancelled','skipped','todo'].map((key,i)=>[key,Number(match[i+1])])):null;
-   const ok=code===0&&!signal&&!emptyFile&&summary!==null&&summary.tests>0&&summary.pass===summary.tests&&['fail','cancelled','skipped','todo'].every(key=>summary[key]===0);
+   const ok=code===0&&!signal&&!emptyFile&&summary!==null&&summary.tests>0&&
+     (expectedTests===undefined||summary.tests===expectedTests)&&summary.pass===summary.tests&&
+     ['fail','cancelled','skipped','todo'].every(key=>summary[key]===0);
    done({ok,code,signal,summary});
   });
  });
@@ -31,8 +33,15 @@ export function validateFullCiEnvironment(env){
  if(!['postgres:','postgresql:'].includes(url.protocol)||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.username!=='math_test'||!['/math_universe_test','/math_universe_integration'].includes(url.pathname))throw Error('Full CI permits only local synthetic math_test databases');
 }
 
-async function main(){
- if(process.argv.length!==2)throw Error('Full CI accepts no test selectors or filters');
+export function ciInventory(names){
+ const files=names.filter(name=>name.endsWith('.test.mjs')).sort();
+ const windows=files.filter(name=>name.endsWith('.windows.test.mjs'));
+ const portable=files.filter(name=>!name.endsWith('.windows.test.mjs'));
+ if(!portable.length||!windows.length)throw Error('Both OS suites must be present');
+ return {files,portable,windows};
+}
+
+async function validatePostgresSuite(){
  validateFullCiEnvironment(process.env);
  const python=spawnSync(process.env.BOOK_INGESTION_PYTHON,['-c','import pypdf, pypdfium2, PIL'],{windowsHide:true,timeout:15000,stdio:'ignore'});
  if(python.error||python.status!==0)throw Error('Native PDF dependencies unavailable');
@@ -43,9 +52,19 @@ async function main(){
   if(!/^(16|18)\./.test(version))throw Error('Full CI requires PostgreSQL 16 or 18');
   console.log('Full CI runtime: Node '+process.versions.node+', PostgreSQL '+version);
  }finally{await pool.end();}
- const files=(await readdir(new URL('../tests/',import.meta.url))).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>resolve('tests',name));
- console.log('Full CI inventory: '+files.length+' files, no exclusions');
- const result=await runStrictTests({files});
+}
+
+async function main(){
+ const mode=process.argv[2]??'all';
+ if(process.argv.length>3||!['all','portable','windows'].includes(mode))throw Error('Invalid CI suite');
+ if(mode==='portable'&&process.platform!=='linux')throw Error('Portable PostgreSQL suite requires Linux');
+ if(mode==='windows'&&(process.platform!=='win32'||process.env.GITHUB_ACTIONS!=='true'))throw Error('Native suite requires hosted Windows');
+ if(!['22','24'].includes(process.versions.node.split('.')[0]))throw Error('Full CI requires Node 22 or 24');
+ if(mode!=='windows')await validatePostgresSuite();
+ const inventory=ciInventory(await readdir(new URL('../tests/',import.meta.url)));
+ const files=(mode==='all'?inventory.files:inventory[mode]).map(name=>resolve('tests',name));
+ console.log('Full CI inventory: '+files.length+' files in '+mode+' suite');
+ const result=await runStrictTests({files,expectedTests:mode==='windows'?22:undefined});
  console.log('Full CI result: '+JSON.stringify(result));
  if(!result.ok)process.exitCode=1;
 }
