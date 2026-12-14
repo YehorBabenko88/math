@@ -8,6 +8,7 @@ import copy
 import unittest
 import uuid
 
+from math_backtest.market_store import Candle, MemoryMarketStore
 from math_paper.contracts import DataRequirement, StrategyDefinition
 from math_paper.research_execution import (
     ResearchExecutionPermit, execute_frozen_strategy, require_execution_permission,
@@ -215,6 +216,49 @@ class HandoffTests(unittest.TestCase):
         self.assertIsInstance(frozen, FrozenDatasets)
         with self.assertRaises(ValueError):
             frozen.iter_candles('ETHUSDT', '1m')
+
+    def test_receipt_mutation_cannot_change_sealed_snapshot(self):
+        frozen, payload = freeze_inputs(DEFINITION, History([candle(0), candle(60000)]),
+                                        'BTCUSDT', 0, 60000)
+        payload[0]['rows'][0]['close'] = -1
+        payload[0]['rows'][0]['open_time'] = 1
+        self.assertTrue(frozen.validate_range('BTCUSDT', 'candles', '1m', 0, 60000, 60000))
+        self.assertEqual(execute_frozen_strategy(DEFINITION, frozen, 'BTCUSDT',
+                         start_ms=0, end_ms=60000, closed_before_ms=999999).output, {'sum': 4})
+        with self.assertRaises(TypeError):
+            frozen.entries[('candles', '1m')]['times'] = ()
+        with self.assertRaises(AttributeError):
+            frozen.entries = {}
+
+    def test_memory_store_snapshot_preserves_complete_rollup_and_is_detached(self):
+        store = MemoryMarketStore().add_candles(
+            [Candle('BTCUSDT', '1m', i * 60000, 1, 2, 1, 2, 1)
+             for i in range(3)])
+        d = StrategyDefinition('rollup', '1', (DataRequirement('candles', ('3m',)),), SumStrategy)
+        frozen, payload = freeze_inputs(d, store, 'BTCUSDT', 0, 0)
+        store.add_candles([Candle('BTCUSDT', '1m', 120000, 1, 9, 1, 9, 1)])
+        c = next(frozen.iter_candles('BTCUSDT', '3m'))
+        self.assertEqual((c.close, c.volume, c.complete), (2, 3, True))
+        self.assertEqual(execute_frozen_strategy(d, frozen, 'BTCUSDT', start_ms=0,
+                         end_ms=0, closed_before_ms=999999).output, {'sum': 2})
+        self.assertEqual(payload[0]['rows'][0]['turnover'], None)
+
+    def test_aggregate_snapshot_does_not_fabricate_event_history_or_turnover(self):
+        store = MemoryMarketStore().add_rows('BTCUSDT', 'public_trade_aggregates', [
+            dict(open_time=0, buy_volume=1, sell_volume=0, turnover=2, trade_count=1)])
+        d = StrategyDefinition('agg', '1', (DataRequirement('public_trade_aggregates', ('1m',)),), Count)
+        frozen, payload = freeze_inputs(d, store, 'BTCUSDT', 0, 0)
+        payload[0]['rows'][0]['buy_volume'] = -1
+        row = next(frozen.iter_public_trade_aggregates('BTCUSDT', '1m'))
+        row['buy_volume'] = 99
+        self.assertEqual(next(frozen.iter_public_trade_aggregates('BTCUSDT', '1m'))['buy_volume'], 1)
+        self.assertTrue(frozen.validate_range('BTCUSDT', 'public_trade_aggregates', '1m', 0, 0, 60000))
+        with self.assertRaisesRegex(ValueError, 'DATASET_ADAPTER_UNAVAILABLE'):
+            store.frozen_rows('BTCUSDT', 'public_trades', '1m', 0, 0)
+        store.add_rows('BTCUSDT', 'public_trade_aggregates', [
+            dict(open_time=0, buy_volume=1, sell_volume=0, turnover=None, trade_count=1)])
+        with self.assertRaisesRegex(ValueError, 'GAP'):
+            freeze_inputs(d, store, 'BTCUSDT', 0, 0)
 
     def test_unsupported_dataset_and_bindings_are_refused(self):
         for kwargs in ({'checkpoint': object()}, {'parameters': {'x': 1}}):
