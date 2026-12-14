@@ -29,10 +29,15 @@ class ResultStore:
     def put(self,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None):
         created_at=time.time() if created_at is None else float(created_at)
         with self.con:
-            self.con.execute('''INSERT OR REPLACE INTO research_results
+            cursor=self.con.execute('''INSERT INTO research_results
                 (run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation)
-                VALUES(?,?,?,?,?,?,NULL,0,0)''',
+                VALUES(?,?,?,?,?,?,NULL,0,0)
+                ON CONFLICT(run_id,symbol,strategy_id,strategy_version) DO UPDATE SET
+                    created_at=excluded.created_at,metrics=excluded.metrics
+                WHERE research_results.job_id IS NULL''',
                 (run_id,symbol,strategy_id,strategy_version,created_at,json.dumps(metrics,sort_keys=True)))
+            if cursor.rowcount!=1:
+                raise ValueError('legacy write cannot replace a fenced result')
     def stage(self,stage_id,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None,job_id=None,lease_token=0,node_generation=0):
         created_at=time.time() if created_at is None else float(created_at)
         with self.con:
@@ -44,16 +49,24 @@ class ResultStore:
     def promote(self,stage_id,lease_validator):
         """Publish a staged result only while its external job lease is valid."""
         with self.con:
+            if not self.con.in_transaction:
+                self.con.execute('BEGIN IMMEDIATE')
             row=self.con.execute('SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation FROM staged_research_results WHERE stage_id=?',(stage_id,)).fetchone()
             if row is None: return False
             if not lease_validator():
                 self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
                 return False
-            existing=self.con.execute('''SELECT lease_token FROM research_results
+            existing=self.con.execute('''SELECT job_id,lease_token,node_generation,metrics FROM research_results
                 WHERE run_id=? AND symbol=? AND strategy_id=? AND strategy_version=?''',row[:4]).fetchone()
-            if existing is not None and int(existing[0] or 0)>int(row[7] or 0):
-                self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
-                return False
+            if existing is not None:
+                job,token,generation,metrics=existing
+                if job is not None and job!=row[6] or int(token or 0)>int(row[7] or 0):
+                    self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
+                    return False
+                if job is not None and int(token or 0)==int(row[7] or 0):
+                    self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
+                    # Exact retry is harmless and preserves the original publication time.
+                    return int(generation or 0)==int(row[8] or 0) and metrics==row[5]
             self.con.execute('''INSERT OR REPLACE INTO research_results
                 (run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation)
                 VALUES(?,?,?,?,?,?,?,?,?)''',row)
