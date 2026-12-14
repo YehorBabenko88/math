@@ -14,14 +14,19 @@ class FrozenParameters:
     values:Mapping[str,Any]
     selected_through:int
 
+def _positive_sizes(*sizes):
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError('sizes must be positive integers')
+
 def chronological_split(rows,*,train_size:int,validation_size:int,test_size:int)->ChronologicalSplit:
+    _positive_sizes(train_size,validation_size,test_size)
     xs=tuple(rows)
     total=train_size+validation_size+test_size
     if total>len(xs): raise ValueError('split exceeds available rows')
     return ChronologicalSplit(xs[:train_size],xs[train_size:train_size+validation_size],xs[train_size+validation_size:total])
 
 def walk_forward_folds(rows,*,train_size:int,validation_size:int,test_size:int,step:int):
-    if min(train_size,validation_size,test_size,step)<=0: raise ValueError('sizes must be positive')
+    _positive_sizes(train_size,validation_size,test_size,step)
     xs=tuple(rows); out=[]
     width=train_size+validation_size+test_size
     start=0
