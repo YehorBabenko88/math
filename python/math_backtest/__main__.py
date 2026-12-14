@@ -26,6 +26,10 @@ MAX_REQUEST_BYTES = 1 << 20
 MAX_HISTORY_BYTES = 1 << 30
 
 
+def _input_metadata(st):
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _read_regular(path, limit):
     """Bytes of a regular, non-symlink file no larger than ``limit``; ``None`` if absent."""
     try:
@@ -34,9 +38,22 @@ def _read_regular(path, limit):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
         raise OSError(f'not a regular file within size limit: {path}')
-    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    with os.fdopen(fd, 'rb') as handle:
-        data = handle.read(limit + 1)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_size > limit
+                or not os.path.samestat(st, opened)
+                or _input_metadata(st) != _input_metadata(opened)):
+            raise OSError(f'input changed or is not a regular file within size limit: {path}')
+        with os.fdopen(fd, 'rb', closefd=False) as handle:
+            data = handle.read(limit + 1)
+        finished = os.fstat(fd)
+        if (_input_metadata(opened) != _input_metadata(finished)
+                or len(data) != finished.st_size):
+            raise OSError(f'input changed while reading: {path}')
+    finally:
+        os.close(fd)
     if len(data) > limit:
         raise OSError(f'file exceeds size limit: {path}')
     return data
