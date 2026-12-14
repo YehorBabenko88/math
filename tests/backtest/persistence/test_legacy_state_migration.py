@@ -64,7 +64,7 @@ class Cursor:
         if m:
             target, cols, select, legacy, key, tail = (m.group(1), m.group(2).split(','), m.group(3),
                                                         m.group(4), m.group(5), m.group(6))
-            consts = {c: CONST[e] for e, c in re.findall(r"('[^']*'|\d+) AS (\w+)", select)}
+            consts = {c: CONST[e] for e, c in re.findall(r"('[^']*'(?:::jsonb)?|\d+) AS (\w+)", select)}
             rows = con.tables.setdefault(target, {})
             self.rowcount = 0
             for k in sorted(con.tables[legacy], key=str):
@@ -87,7 +87,7 @@ class Cursor:
         m = re.match(r'SELECT l\.(\w+) FROM (\w+) l JOIN (\w+) m ON m\.\w+=l\.\w+ WHERE (.*) ORDER BY', flat)
         if m:
             key, legacy, target = m.group(1), m.group(2), m.group(3)
-            pairs = re.findall(r"m\.(\w+) IS DISTINCT FROM (l\.\w+|'[^']*'|\d+)", m.group(4))
+            pairs = re.findall(r"m\.(\w+) IS DISTINCT FROM (l\.\w+|'[^']*'(?:::jsonb)?|\d+)", m.group(4))
             want = lambda k, c, e: con.tables[legacy][k][c] if e.startswith('l.') else CONST[e]
             self.result = [(k,) for k in sorted(con.tables[legacy], key=str) if k in con.tables.get(target, {})
                            and any(con.tables[target][k][c] != want(k, c, e) for c, e in pairs)]
@@ -95,7 +95,7 @@ class Cursor:
         raise AssertionError(f'unexpected SQL: {flat}')
 
 
-CONST = {"''": '', '0': 0}
+CONST = {"''": '', '0': 0, "'[]'::jsonb": []}
 
 
 class Con:
@@ -179,7 +179,8 @@ def test_copy_is_read_only_idempotent_and_reports_conflicts():
     assert con.tables['math_backtest_brain_lease'][True]['epoch'] == 11
     # membership target was only the seeded default row: legacy state is taken over
     assert first['strattester_membership']['copied'] == 1
-    assert con.tables['math_backtest_membership'][True]['members'] == ['n1', 'n2']
+    # generation continues; the legacy roster is not a Math roster (no leadership by name)
+    assert con.tables['math_backtest_membership'][True] == {'singleton': True, 'generation': 4, 'members': []}
     assert first['strattester_learning_log']['copied'] == 2 and con.sequence == 3
     assert first['strattester_learning_events']['copied'] == 1
     second = by_table(migrate_legacy_state(con))
@@ -298,6 +299,37 @@ def test_postgres_legacy_brain_lease_is_not_leadership_in_math():
             assert lease['epoch'] == 8                             # epochs stay monotonic
             assert by_table(store.migrate_legacy_state())['strattester_brain_lease']['copied'] == 0
             assert store.brain_lease()['holder'] == 'pc1' and store.brain_lease()['epoch'] == 8
+        finally:
+            store.close()
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
+
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+def test_postgres_legacy_membership_cannot_grant_leadership():
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_member_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_membership(singleton BOOLEAN PRIMARY KEY,'
+                      'generation BIGINT NOT NULL,members JSONB NOT NULL)')
+        admin.execute(f"""INSERT INTO {schema}.strattester_membership VALUES (TRUE,4,'["n1","n2"]'::jsonb)""")
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            store.migrate_legacy_state()
+            assert store.membership() == {'generation': 4, 'members': ()}
+            assert store.acquire_brain_lease('n1', membership_generation=4) is None
+            assert not store.renew_brain_lease('n1', 1, membership_generation=4)
+            roster = store.replace_membership(['m1'], expected_generation=4)
+            assert roster == {'generation': 5, 'members': ('m1',)}
+            assert store.acquire_brain_lease('m1', membership_generation=5)['holder'] == 'm1'
+            assert by_table(store.migrate_legacy_state())['strattester_membership']['copied'] == 0
+            assert store.membership()['members'] == ('m1',)
         finally:
             store.close()
     finally:

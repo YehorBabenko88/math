@@ -35,16 +35,29 @@ class Cursor:
             for key, payload in sorted(self.con.legacy.items()):
                 if key not in self.con.target:
                     self.con.target[key] = neutral(payload); self.rowcount += 1
+        elif sql.startswith('UPDATE math_backtest_jobs'):
+            for k, payload in self.con.legacy.items():
+                if active(payload) and self.con.target.get(k) == payload:
+                    self.con.target[k] = neutral(payload)
+        elif sql.startswith('SELECT l.id') and "lease_owner' IS NOT DISTINCT" in sql:
+            self.result = [(k,) for k in sorted(self.con.legacy)
+                           if active(self.con.legacy[k]) and k in self.con.target and active(self.con.target[k])
+                           and self.con.target[k].get('lease_owner') == self.con.legacy[k].get('lease_owner')
+                           and (self.con.target[k].get('lease_token') or 0) == (self.con.legacy[k].get('lease_token') or 0)]
+        elif sql.startswith('SELECT l.id') and 'AND m.payload=' in sql:
+            self.result = [(k,) for k in sorted(self.con.legacy) if active(self.con.legacy[k])
+                           and self.con.target.get(k) == neutral(self.con.legacy[k])]
         elif sql.startswith('SELECT l.id'):
             self.result = [(k,) for k in sorted(self.con.legacy)
                            if k in self.con.target and self.con.target[k] != neutral(self.con.legacy[k])]
-        elif sql.startswith('SELECT id FROM strattester_jobs WHERE'):
-            self.result = [(k,) for k in sorted(self.con.legacy)
-                           if self.con.legacy[k].get('state') in ('LEASED', 'RUNNING')]
 
     def fetchone(self): return self.result[0]
 
     def fetchall(self): return list(self.result)
+
+
+def active(payload):
+    return payload.get('state') in ('LEASED', 'RUNNING')
 
 
 def neutral(payload):
@@ -63,7 +76,7 @@ class Con:
 
     def commit(self): self.commits += 1
 
-    def rollback(self): pass
+    def rollback(self): self.rollbacks = getattr(self, 'rollbacks', 0) + 1
 
 
 def _writes_legacy(sql):
@@ -105,6 +118,32 @@ def test_copy_is_idempotent_read_only_and_never_overwrites():
     assert (second['copied'], second['already_present']) == (0, 3)
     assert con.legacy == legacy
     assert not any(_writes_legacy(sql) for sql in con.sql)
+
+
+def test_rerun_repairs_row_copied_raw_by_an_earlier_migration():
+    legacy = {'a': {'state': 'RUNNING', 'lease_owner': 'pc1', 'lease_until': 9e12, 'lease_token': 4}}
+    con = Con(legacy=dict(legacy), target={'a': dict(legacy['a'])})  # copied raw by the old copier
+    receipt = migrate_legacy_jobs(con)
+    assert con.target['a'] == neutral(legacy['a'])
+    assert (receipt['copied'], receipt['conflicting_ids'], receipt['lease_neutralized_ids']) == (0, [], ['a'])
+
+
+def test_active_target_still_holding_legacy_owner_and_token_fails_closed():
+    legacy = {'a': {'state': 'RUNNING', 'lease_owner': 'pc1', 'lease_until': 9e12, 'lease_token': 4}}
+    changed = {**legacy['a'], 'note': 'changed after a raw copy'}
+    con = Con(legacy=dict(legacy), target={'a': dict(changed)})
+    with pytest.raises(ValueError, match='LEGACY_LEASE_AUTHORITY_CONFLICT: a'):
+        migrate_legacy_jobs(con)
+    assert con.target['a'] == changed and con.commits == 0 and con.rollbacks == 1
+
+
+def test_math_owned_active_lease_is_preserved_and_reported():
+    legacy = {'a': {'state': 'RUNNING', 'lease_owner': 'pc1', 'lease_token': 4}}
+    mine = {'state': 'RUNNING', 'lease_owner': 'pc1', 'lease_token': 6}  # Math reclaimed it since
+    con = Con(legacy=dict(legacy), target={'a': dict(mine)})
+    receipt = migrate_legacy_jobs(con)
+    assert con.target['a'] == mine
+    assert (receipt['conflicting_ids'], receipt['lease_neutralized_ids']) == (['a'], [])
 
 
 def test_store_uses_math_backtest_jobs_table():
@@ -182,6 +221,35 @@ def test_postgres_legacy_running_job_has_no_lease_authority_in_math(pg_schema):
         claimed = store.claim_ready_jobs('pc1', 1, now=1.0)
         assert [j.id for j in claimed] == [job.id] and claimed[0].lease_token == 6
         assert store.migrate_legacy_jobs()['conflicting_ids'] == [job.id]  # Math has moved on: Math row wins
+    finally:
+        store.close()
+
+
+@needs_pg
+def test_postgres_rerun_neutralizes_raw_copy_and_refuses_changed_legacy_authority(pg_schema):
+    psycopg, dsn, admin, schema = pg_schema
+    a = Job.new('backtest', symbol='BTCUSDT', state=JobState.READY)
+    b = Job.new('backtest', symbol='ETHUSDT', state=JobState.READY)
+    ra = PostgresStateStore._encode(a.with_state(JobState.RUNNING, lease_owner='pc1', lease_until=9e12, lease_token=4))
+    rb = PostgresStateStore._encode(b.with_state(JobState.LEASED, lease_owner='pc2', lease_until=9e12, lease_token=2))
+    admin.execute(f'CREATE TABLE {schema}.strattester_jobs(id TEXT PRIMARY KEY,payload JSONB NOT NULL)')
+    store = PostgresStateStore.connect(dsn)
+    try:
+        for job, raw in ((a, ra), (b, rb)):
+            admin.execute(f'INSERT INTO {schema}.strattester_jobs VALUES(%s,%s::jsonb)', (job.id, json.dumps(raw)))
+        # state left by the pre-7f786e8 copier: raw legacy payloads in the target
+        admin.execute(f'INSERT INTO {schema}.math_backtest_jobs SELECT id,payload FROM {schema}.strattester_jobs')
+        receipt = store.migrate_legacy_jobs()
+        assert receipt['lease_neutralized_ids'] == sorted([a.id, b.id]) and receipt['conflicting_ids'] == []
+        assert store.lease_valid(a.id, 'pc1', 4, now=1.0) is False
+        store.con.rollback()  # end the read transaction; the migration starts its own snapshot
+        # a target that changed but still carries the legacy owner/token: refuse, change nothing
+        changed = dict(ra, symbol='CHANGED')
+        admin.execute(f'UPDATE {schema}.math_backtest_jobs SET payload=%s::jsonb WHERE id=%s', (json.dumps(changed), a.id))
+        with pytest.raises(ValueError, match='LEGACY_LEASE_AUTHORITY_CONFLICT'):
+            store.migrate_legacy_jobs()
+        row = admin.execute(f'SELECT payload FROM {schema}.math_backtest_jobs WHERE id=%s', (a.id,)).fetchone()[0]
+        assert row == changed
     finally:
         store.close()
 

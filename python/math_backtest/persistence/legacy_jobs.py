@@ -57,8 +57,24 @@ COPY_SQL = ('INSERT INTO math_backtest_jobs(id,payload) '
             'ON CONFLICT(id) DO NOTHING')
 CONFLICTS_SQL = ('SELECT l.id FROM strattester_jobs l JOIN math_backtest_jobs m ON m.id=l.id '
                  f'WHERE m.payload IS DISTINCT FROM {_neutral_job_sql("(l.payload::jsonb)")} ORDER BY l.id')
-NEUTRALIZED_SQL = ("SELECT id FROM strattester_jobs "
-                   f"WHERE (payload::jsonb)->>'state' IN {_ACTIVE_SQL} ORDER BY id")
+# A target row that is still byte-identical to an active legacy row was copied
+# with its legacy lease (e.g. by an earlier migration version): neutralize it in
+# place. Rows Math has changed since are never overwritten.
+REPAIR_SQL = (f'UPDATE math_backtest_jobs m SET payload={_neutral_job_sql("(l.payload::jsonb)")} '
+              'FROM strattester_jobs l WHERE m.id=l.id AND m.payload=(l.payload::jsonb) '
+              f"AND (l.payload::jsonb)->>'state' IN {_ACTIVE_SQL}")
+# Verified after the copy: active legacy ids whose target row is the neutral form.
+NEUTRALIZED_SQL = ('SELECT l.id FROM strattester_jobs l JOIN math_backtest_jobs m ON m.id=l.id '
+                   f"WHERE (l.payload::jsonb)->>'state' IN {_ACTIVE_SQL} "
+                   f'AND m.payload={_neutral_job_sql("(l.payload::jsonb)")} ORDER BY l.id')
+# Fail closed: an active target that still carries the legacy owner and token
+# (changed otherwise, so not repairable without overwriting Math state).
+AUTHORITY_CONFLICTS_SQL = ('SELECT l.id FROM strattester_jobs l JOIN math_backtest_jobs m ON m.id=l.id '
+                           f"WHERE (l.payload::jsonb)->>'state' IN {_ACTIVE_SQL} "
+                           f"AND m.payload->>'state' IN {_ACTIVE_SQL} "
+                           "AND m.payload->'lease_owner' IS NOT DISTINCT FROM (l.payload::jsonb)->'lease_owner' "
+                           "AND COALESCE(m.payload->'lease_token','0'::jsonb) "
+                           "IS NOT DISTINCT FROM COALESCE((l.payload::jsonb)->'lease_token','0'::jsonb) ORDER BY l.id")
 
 
 def migrate_legacy_jobs(con):
@@ -83,6 +99,11 @@ def migrate_legacy_jobs(con):
                 legacy_rows = int(cur.fetchone()[0])
                 cur.execute(COPY_SQL)
                 copied = int(cur.rowcount)
+                cur.execute(REPAIR_SQL)
+                cur.execute(AUTHORITY_CONFLICTS_SQL)
+                stale = [row[0] for row in cur.fetchall()]
+                if stale:
+                    raise ValueError('LEGACY_LEASE_AUTHORITY_CONFLICT: ' + ','.join(map(str, stale)))
                 cur.execute(CONFLICTS_SQL)
                 conflicts = [row[0] for row in cur.fetchall()]
                 cur.execute(NEUTRALIZED_SQL)
@@ -92,7 +113,7 @@ def migrate_legacy_jobs(con):
                            'legacy_rows': legacy_rows, 'copied': copied,
                            'already_present': legacy_rows - copied,
                            'conflicting_ids': conflicts,
-                           # legacy ids whose LEASED/RUNNING lease was not carried over
+                           # active legacy ids verified neutral in the target after this run
                            'lease_neutralized_ids': neutralized}
         con.commit()
         return receipt
@@ -134,6 +155,11 @@ _SINGLETON_UNTOUCHED = {
 LEGACY_AUTHORITY_RESET = {
     'math_backtest_brain_lease': {'holder': "''", 'expires_at': '0'},
     'math_backtest_nodes': {'last_seen': '0'},
+    # The roster gates acquire/renew_brain_lease(membership_generation=...): a
+    # legacy member list would let a node reusing a legacy name lead without a
+    # Math heartbeat. Generation is kept (monotonic); the next
+    # replace_membership(expected_generation=...) installs the Math roster.
+    'math_backtest_membership': {'members': "'[]'::jsonb"},
 }
 
 LEGACY_COLUMNS_SQL = ('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(%s) '
