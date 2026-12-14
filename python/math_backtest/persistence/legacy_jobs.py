@@ -34,11 +34,31 @@ RECEIPT_SCHEMA = 'math.backtest.legacy-jobs-migration.v1'
 CREATE_TARGET_SQL = 'CREATE TABLE IF NOT EXISTS math_backtest_jobs(id TEXT PRIMARY KEY,payload JSONB NOT NULL)'
 LEGACY_PRESENT_SQL = "SELECT to_regclass('strattester_jobs') IS NOT NULL"
 LEGACY_COUNT_SQL = 'SELECT count(*) FROM strattester_jobs'
+# Legacy jobs keep their identity (id, inputs, attempts, history), but no legacy
+# lease authority: a job that was LEASED/RUNNING under Strattester is copied as
+# RETRYABLE without owner/expiry and with ``lease_token`` advanced, exactly as an
+# expired lease is recovered. A Math worker that happens to reuse the legacy
+# owner name therefore cannot pass ``lease_valid`` with the legacy token and
+# finalize work it never ran; the job is claimed afresh instead.
+ACTIVE_LEGACY_STATES = ('LEASED', 'RUNNING')
+NEUTRALIZED_ERROR = 'LEGACY_LEASE_NEUTRALIZED'
+_ACTIVE_SQL = "('LEASED','RUNNING')"
+
+
+def _neutral_job_sql(p):
+    return (f"CASE WHEN {p}->>'state' IN {_ACTIVE_SQL} THEN {p} || jsonb_build_object("
+            f"'state','RETRYABLE','lease_owner',NULL::text,'lease_until',NULL::float8,"
+            f"'lease_token',COALESCE(({p}->>'lease_token')::bigint,0)+1,"
+            f"'error','{NEUTRALIZED_ERROR}') ELSE {p} END")
+
+
 COPY_SQL = ('INSERT INTO math_backtest_jobs(id,payload) '
-            'SELECT id,payload::jsonb FROM strattester_jobs ORDER BY id '
+            f'SELECT id,{_neutral_job_sql("(payload::jsonb)")} FROM strattester_jobs ORDER BY id '
             'ON CONFLICT(id) DO NOTHING')
 CONFLICTS_SQL = ('SELECT l.id FROM strattester_jobs l JOIN math_backtest_jobs m ON m.id=l.id '
-                 'WHERE m.payload IS DISTINCT FROM l.payload::jsonb ORDER BY l.id')
+                 f'WHERE m.payload IS DISTINCT FROM {_neutral_job_sql("(l.payload::jsonb)")} ORDER BY l.id')
+NEUTRALIZED_SQL = ("SELECT id FROM strattester_jobs "
+                   f"WHERE (payload::jsonb)->>'state' IN {_ACTIVE_SQL} ORDER BY id")
 
 
 def migrate_legacy_jobs(con):
@@ -57,7 +77,7 @@ def migrate_legacy_jobs(con):
                 receipt = {'schema': RECEIPT_SCHEMA, 'legacy_table': LEGACY_TABLE,
                            'target_table': TARGET_TABLE, 'legacy_present': False,
                            'legacy_rows': 0, 'copied': 0, 'already_present': 0,
-                           'conflicting_ids': []}
+                           'conflicting_ids': [], 'lease_neutralized_ids': []}
             else:
                 cur.execute(LEGACY_COUNT_SQL)
                 legacy_rows = int(cur.fetchone()[0])
@@ -65,11 +85,15 @@ def migrate_legacy_jobs(con):
                 copied = int(cur.rowcount)
                 cur.execute(CONFLICTS_SQL)
                 conflicts = [row[0] for row in cur.fetchall()]
+                cur.execute(NEUTRALIZED_SQL)
+                neutralized = [row[0] for row in cur.fetchall()]
                 receipt = {'schema': RECEIPT_SCHEMA, 'legacy_table': LEGACY_TABLE,
                            'target_table': TARGET_TABLE, 'legacy_present': True,
                            'legacy_rows': legacy_rows, 'copied': copied,
                            'already_present': legacy_rows - copied,
-                           'conflicting_ids': conflicts}
+                           'conflicting_ids': conflicts,
+                           # legacy ids whose LEASED/RUNNING lease was not carried over
+                           'lease_neutralized_ids': neutralized}
         con.commit()
         return receipt
     except Exception:
@@ -103,19 +127,30 @@ _SINGLETON_UNTOUCHED = {
     'math_backtest_membership': 'math_backtest_membership.generation=0',
 }
 
+# Legacy leadership and liveness are not authority in Math: the brain lease keeps
+# its epoch (so the next Math leader's epoch is strictly greater and fences any
+# legacy holder) but not its holder/expiry; copied nodes keep identity, meta and
+# generation but are not considered alive until they heartbeat to Math.
+LEGACY_AUTHORITY_RESET = {
+    'math_backtest_brain_lease': {'holder': "''", 'expires_at': '0'},
+    'math_backtest_nodes': {'last_seen': '0'},
+}
+
 LEGACY_COLUMNS_SQL = ('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(%s) '
                       'AND attnum>0 AND NOT attisdropped ORDER BY attnum')
 
 
 def _state_table_sql(legacy, target, key, columns, singleton):
     cols = ','.join(columns)
-    copy = f'INSERT INTO {target}({cols}) SELECT {cols} FROM {legacy} ORDER BY {key} '
+    reset = LEGACY_AUTHORITY_RESET.get(target, {})
+    select = ','.join(f'{reset[c]} AS {c}' if c in reset else c for c in columns)
+    copy = f'INSERT INTO {target}({cols}) SELECT {select} FROM {legacy} ORDER BY {key} '
     if singleton:
         updates = ','.join(f'{c}=excluded.{c}' for c in columns if c != key)
         copy += f'ON CONFLICT({key}) DO UPDATE SET {updates} WHERE {_SINGLETON_UNTOUCHED[target]}'
     else:
         copy += 'ON CONFLICT DO NOTHING'
-    differs = ' OR '.join(f'm.{c} IS DISTINCT FROM l.{c}' for c in columns)
+    differs = ' OR '.join(f'm.{c} IS DISTINCT FROM {reset[c] if c in reset else "l." + c}' for c in columns)
     conflicts = (f'SELECT l.{key} FROM {legacy} l JOIN {target} m ON m.{key}=l.{key} '
                  f'WHERE {differs} ORDER BY l.{key}')
     return copy, conflicts

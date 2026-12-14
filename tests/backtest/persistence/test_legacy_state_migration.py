@@ -60,13 +60,15 @@ class Cursor:
         m = re.match(r'SELECT count\(\*\) FROM (\w+)$', flat)
         if m:
             self.result = [(len(con.tables[m.group(1)]),)]; return
-        m = re.match(r'INSERT INTO (\w+)\(([\w,]+)\) SELECT [\w,]+ FROM (\w+) ORDER BY (\w+) (.*)$', flat)
+        m = re.match(r'INSERT INTO (\w+)\(([\w,]+)\) SELECT (.+?) FROM (\w+) ORDER BY (\w+) (.*)$', flat)
         if m:
-            target, cols, legacy, key, tail = m.group(1), m.group(2).split(','), m.group(3), m.group(4), m.group(5)
+            target, cols, select, legacy, key, tail = (m.group(1), m.group(2).split(','), m.group(3),
+                                                        m.group(4), m.group(5), m.group(6))
+            consts = {c: CONST[e] for e, c in re.findall(r"('[^']*'|\d+) AS (\w+)", select)}
             rows = con.tables.setdefault(target, {})
             self.rowcount = 0
             for k in sorted(con.tables[legacy], key=str):
-                src = con.tables[legacy][k]
+                src = {**con.tables[legacy][k], **consts}
                 new = {**TARGET_DEFAULTS.get(target, {}), **{c: src[c] for c in cols}}
                 if k in rows:
                     if 'DO UPDATE' in tail:
@@ -85,11 +87,15 @@ class Cursor:
         m = re.match(r'SELECT l\.(\w+) FROM (\w+) l JOIN (\w+) m ON m\.\w+=l\.\w+ WHERE (.*) ORDER BY', flat)
         if m:
             key, legacy, target = m.group(1), m.group(2), m.group(3)
-            cols = re.findall(r'm\.(\w+) IS DISTINCT FROM', m.group(4))
+            pairs = re.findall(r"m\.(\w+) IS DISTINCT FROM (l\.\w+|'[^']*'|\d+)", m.group(4))
+            want = lambda k, c, e: con.tables[legacy][k][c] if e.startswith('l.') else CONST[e]
             self.result = [(k,) for k in sorted(con.tables[legacy], key=str) if k in con.tables.get(target, {})
-                           and any(con.tables[target][k][c] != con.tables[legacy][k][c] for c in cols)]
+                           and any(con.tables[target][k][c] != want(k, c, e) for c, e in pairs)]
             return
         raise AssertionError(f'unexpected SQL: {flat}')
+
+
+CONST = {"''": '', '0': 0}
 
 
 class Con:
@@ -166,7 +172,8 @@ def test_copy_is_read_only_idempotent_and_reports_conflicts():
     assert (first['strattester_nodes']['copied'], first['strattester_nodes']['already_present']) == (1, 1)
     assert first['strattester_nodes']['conflicting_keys'] == ['n2']
     assert con.tables['math_backtest_nodes']['n2']['generation'] == 9
-    assert con.tables['math_backtest_nodes']['n1'] == tables['strattester_nodes']['n1']
+    # identity, meta and generation are kept; legacy liveness is not (alive only after a Math heartbeat)
+    assert con.tables['math_backtest_nodes']['n1'] == {**tables['strattester_nodes']['n1'], 'last_seen': 0}
     assert first['strattester_brain_lease']['copied'] == 0
     assert first['strattester_brain_lease']['conflicting_keys'] == [True]
     assert con.tables['math_backtest_brain_lease'][True]['epoch'] == 11
@@ -187,8 +194,12 @@ def test_singleton_default_row_is_replaced_but_advanced_row_is_not():
     con = Con(tables, FULL_COLUMNS)
     receipt = by_table(migrate_legacy_state(con))
     assert receipt['strattester_brain_lease']['copied'] == 1
-    assert con.tables['math_backtest_brain_lease'][True] == tables['strattester_brain_lease'][True]
+    # epoch continues (the next Math leader gets epoch 8 and fences the legacy holder);
+    # the legacy holder and expiry are not leadership in Math
+    assert con.tables['math_backtest_brain_lease'][True] == {'singleton': True, 'holder': '', 'epoch': 7,
+                                                              'expires_at': 0}
     assert receipt['strattester_brain_lease']['conflicting_keys'] == []
+    assert by_table(migrate_legacy_state(con))['strattester_brain_lease']['conflicting_keys'] == []
 
 
 def test_older_legacy_schema_copies_only_existing_columns():
@@ -260,6 +271,35 @@ def test_postgres_legacy_state_copy_is_read_only_and_idempotent():
         nxt = admin.execute(f"SELECT nextval(pg_get_serial_sequence('{schema}.math_backtest_learning_log','sequence'))").fetchone()[0]
         assert nxt == 8
         assert admin.execute(f'SELECT generation FROM {schema}.math_backtest_nodes').fetchall() == [(0,)]
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+def test_postgres_legacy_brain_lease_is_not_leadership_in_math():
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_lease_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_brain_lease(singleton BOOLEAN PRIMARY KEY,holder TEXT NOT NULL,'
+                      'epoch BIGINT NOT NULL,expires_at DOUBLE PRECISION NOT NULL)')
+        # an unexpired legacy leader (far-future expiry)
+        admin.execute(f"INSERT INTO {schema}.strattester_brain_lease VALUES (TRUE,'pc1',7,9e12)")
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            store.migrate_legacy_state()
+            assert store.brain_lease() == {'holder': '', 'epoch': 7, 'expires_at': 0.0}
+            assert not store.renew_brain_lease('pc1', 7)          # legacy holder has no authority
+            lease = store.acquire_brain_lease('pc1')               # even when a node reuses the name
+            assert lease['epoch'] == 8                             # epochs stay monotonic
+            assert by_table(store.migrate_legacy_state())['strattester_brain_lease']['copied'] == 0
+            assert store.brain_lease()['holder'] == 'pc1' and store.brain_lease()['epoch'] == 8
+        finally:
+            store.close()
     finally:
         admin.execute(f'DROP SCHEMA {schema} CASCADE')
         admin.close()

@@ -34,14 +34,25 @@ class Cursor:
             self.rowcount = 0
             for key, payload in sorted(self.con.legacy.items()):
                 if key not in self.con.target:
-                    self.con.target[key] = payload; self.rowcount += 1
+                    self.con.target[key] = neutral(payload); self.rowcount += 1
         elif sql.startswith('SELECT l.id'):
             self.result = [(k,) for k in sorted(self.con.legacy)
-                           if k in self.con.target and self.con.target[k] != self.con.legacy[k]]
+                           if k in self.con.target and self.con.target[k] != neutral(self.con.legacy[k])]
+        elif sql.startswith('SELECT id FROM strattester_jobs WHERE'):
+            self.result = [(k,) for k in sorted(self.con.legacy)
+                           if self.con.legacy[k].get('state') in ('LEASED', 'RUNNING')]
 
     def fetchone(self): return self.result[0]
 
     def fetchall(self): return list(self.result)
+
+
+def neutral(payload):
+    """Independent oracle of the copy rule: no legacy lease authority survives."""
+    if payload.get('state') not in ('LEASED', 'RUNNING'):
+        return payload
+    return {**payload, 'state': 'RETRYABLE', 'lease_owner': None, 'lease_until': None,
+            'lease_token': int(payload.get('lease_token') or 0) + 1, 'error': 'LEGACY_LEASE_NEUTRALIZED'}
 
 
 class Con:
@@ -64,6 +75,24 @@ def test_missing_legacy_table_is_a_noop_receipt():
     con = Con(legacy=None)
     receipt = migrate_legacy_jobs(con)
     assert receipt['legacy_present'] is False and receipt['copied'] == 0 and con.commits == 1
+    assert receipt['lease_neutralized_ids'] == []
+
+
+def test_active_legacy_lease_is_not_carried_over_but_identity_is():
+    legacy = {'a': {'state': 'RUNNING', 'lease_owner': 'pc1', 'lease_until': 9e12, 'lease_token': 4,
+                    'symbol': 'BTCUSDT', 'attempts': 2},
+              'b': {'state': 'LEASED', 'lease_owner': 'pc2', 'lease_until': 9e12},
+              'c': {'state': 'READY'}}
+    con = Con(legacy=dict(legacy))
+    receipt = migrate_legacy_jobs(con)
+    assert receipt['lease_neutralized_ids'] == ['a', 'b'] and receipt['conflicting_ids'] == []
+    a = con.target['a']
+    assert (a['state'], a['lease_owner'], a['lease_until'], a['lease_token']) == ('RETRYABLE', None, None, 5)
+    assert (a['symbol'], a['attempts'], a['error']) == ('BTCUSDT', 2, 'LEGACY_LEASE_NEUTRALIZED')
+    assert con.target['b']['lease_token'] == 1 and con.target['c'] == {'state': 'READY'}
+    again = migrate_legacy_jobs(con)
+    assert (again['copied'], again['conflicting_ids']) == (0, [])
+    assert con.legacy == legacy
 
 
 def test_copy_is_idempotent_read_only_and_never_overwrites():
@@ -132,6 +161,29 @@ def test_postgres_legacy_copy_is_read_only_and_idempotent(pg_schema):
         store.close()
     after = admin.execute(f'SELECT id,payload FROM {schema}.strattester_jobs ORDER BY id').fetchall()
     assert after == before
+
+
+@needs_pg
+def test_postgres_legacy_running_job_has_no_lease_authority_in_math(pg_schema):
+    psycopg, dsn, admin, schema = pg_schema
+    job = Job.new('backtest', symbol='BTCUSDT', state=JobState.READY)
+    running = job.with_state(JobState.RUNNING, lease_owner='pc1', lease_until=9e12, lease_token=4)
+    admin.execute(f'CREATE TABLE {schema}.strattester_jobs(id TEXT PRIMARY KEY,payload JSONB NOT NULL)')
+    admin.execute(f'INSERT INTO {schema}.strattester_jobs(id,payload) VALUES(%s,%s::jsonb)',
+                  (job.id, json.dumps(PostgresStateStore._encode(running))))
+    store = PostgresStateStore.connect(dsn)
+    try:
+        receipt = store.migrate_legacy_jobs()
+        assert receipt['lease_neutralized_ids'] == [job.id] and receipt['conflicting_ids'] == []
+        # the legacy owner/token is no fence in Math, even for a worker reusing the name
+        assert store.lease_valid(job.id, 'pc1', 4, now=1.0) is False
+        copied = store.get_job(job.id)
+        assert (copied.state, copied.lease_owner, copied.lease_token) == (JobState.RETRYABLE, None, 5)
+        claimed = store.claim_ready_jobs('pc1', 1, now=1.0)
+        assert [j.id for j in claimed] == [job.id] and claimed[0].lease_token == 6
+        assert store.migrate_legacy_jobs()['conflicting_ids'] == [job.id]  # Math has moved on: Math row wins
+    finally:
+        store.close()
 
 
 @needs_pg
