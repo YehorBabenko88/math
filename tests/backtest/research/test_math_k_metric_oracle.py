@@ -51,3 +51,18 @@ def test_drawdown_preserves_representable_loss(nets):
     expected = float(_drawdown(nets))
     assert expected > 0
     assert evaluate_trades(_rows(nets)).max_drawdown == expected
+
+
+def test_drawdown_exhaustive_short_paths():
+    """Finite binary64 inputs; round the exact interval maximum only once."""
+    from itertools import product
+
+    values = (-1e16, -1.0, 0.0, 1.0, 1e16)
+    mismatches = []
+    for length in range(5):
+        for nets in product(values, repeat=length):
+            expected = float(_drawdown(nets))
+            actual = evaluate_trades(_rows(nets)).max_drawdown
+            if actual != expected:
+                mismatches.append((nets, expected, actual))
+    assert not mismatches, (len(mismatches), mismatches[:5])
