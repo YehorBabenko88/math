@@ -66,7 +66,8 @@ import re
 from decimal import Context, Decimal
 
 from .engine.executor import execute_strategy, requirements_ready
-from .market_store import TIMEFRAME_MS, MarketHistoryError, load_market_history
+from math_resource_budget import BudgetCounter, BudgetExceeded, BudgetLimits
+from .market_store import TIMEFRAME_MS, MAX_ROWS, _SECTIONS, MarketHistoryError, load_market_history
 from .strategies.registry import default_registry
 
 JOB_SCHEMA = 'math.backtest.job.v1'
@@ -76,6 +77,16 @@ RESULT_SCHEMA = 'math.backtest.result.v1'
 MATH_VERSION = '0.1.1.dev41'
 MAX_SAFE_INT = 2 ** 53 - 1
 MAX_SYMBOLS = 256
+# Candidate logical job ceilings reuse the existing individual upper bounds.
+# These are admission limits, NOT a measured RSS/CPU or scheduler reservation.
+MAX_JOB_BYTES = 1 << 30
+MAX_JOB_ROWS = MAX_ROWS
+
+
+def new_job_budget():
+    """One single-owner ledger for raw request/history bytes and history rows."""
+    return BudgetCounter(BudgetLimits(max_ops=MAX_JOB_ROWS, max_read_bytes=MAX_JOB_BYTES,
+                                      max_write_bytes=0, max_live_bytes=0, max_output_bytes=0))
 
 _REQUIRED_KEYS = frozenset(('schema', 'job_id', 'strategy', 'symbols', 'start_ms', 'end_ms', 'timeframe'))
 _OPTIONAL_KEYS = frozenset(('initial_capital', 'options'))
@@ -277,7 +288,7 @@ def _symbol_metrics(result, capital):
     return metrics, trades
 
 
-def run_backtest(request, histories, *, registry=None):
+def run_backtest(request, histories, *, registry=None, _budget=None):
     """Run one ``math.backtest.job.v1`` request over in-memory history documents.
 
     ``histories`` maps symbol -> ``math.backtest.market-history.v1`` document.
@@ -290,6 +301,21 @@ def run_backtest(request, histories, *, registry=None):
         return failed_result(request, exc.code, request_sha256=request_sha256)
     start_ms, end_ms = request['start_ms'], request['end_ms']
     capital = Decimal(request['initial_capital']) if 'initial_capital' in request else None
+    # CLI supplies its existing byte ledger; direct in-memory callers get the
+    # same row ceiling. Count all sections, including rows outside the window,
+    # before hashing or expanding any store. Invalid shapes remain subject to
+    # the existing history validator. No row charge is duplicated.
+    budget = new_job_budget() if _budget is None else _budget
+    try:
+        for symbol in sorted(request['symbols']):
+            doc = histories.get(symbol) if isinstance(histories, dict) else None
+            if isinstance(doc, dict):
+                for section in _SECTIONS:
+                    rows = doc.get(section, [])
+                    if isinstance(rows, list):
+                        budget.charge('enumeration', ops=len(rows))
+    except BudgetExceeded:
+        return failed_result(request, 'HISTORY_INVALID', request_sha256=request_sha256)
     history_sha256, stores = {}, {}
     for symbol in sorted(request['symbols']):
         doc = histories.get(symbol) if isinstance(histories, dict) else None
