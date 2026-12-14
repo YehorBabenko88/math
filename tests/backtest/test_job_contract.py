@@ -255,8 +255,17 @@ def run_cli(job, result=None):
                      '--result', str(result)]), result
 
 
+def symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlink privilege unavailable')
+        raise
+
+
 def listing(path):
-    return sorted(str(p.relative_to(path)) for p in path.rglob('*'))
+    return sorted(p.relative_to(path).as_posix() for p in path.rglob('*'))
 
 
 def test_cli_completed_writes_only_result(tmp_path):
@@ -308,7 +317,7 @@ def test_cli_missing_request_file(tmp_path):
     (lambda h: (h / 'BTCUSDT.json').unlink(), 'HISTORY_MISSING'),
     (lambda h: (h / 'BTCUSDT.json').write_text('{"schema":'), 'HISTORY_INVALID'),
     (lambda h: (h / 'BTCUSDT.json').write_text(json.dumps({**history(), 'symbol': 'ETHUSDT'})), 'HISTORY_SYMBOL_MISMATCH'),
-    (lambda h: ((h / 'BTCUSDT.json').rename(h / 'real.json'), (h / 'BTCUSDT.json').symlink_to(h / 'real.json')),
+    (lambda h: ((h / 'BTCUSDT.json').rename(h / 'real.json'), symlink_or_skip(h / 'BTCUSDT.json', h / 'real.json')),
      'HISTORY_UNREADABLE'),
 ])
 def test_cli_refused_history_exit_2(tmp_path, setup, code):
@@ -332,7 +341,7 @@ def test_cli_refuses_result_inside_history_dir_without_writing(tmp_path, capsys)
 
 def test_cli_refuses_result_via_symlinked_parent_into_history(tmp_path):
     job = write_job(tmp_path)
-    (tmp_path / 'alias').symlink_to(job / 'history')
+    symlink_or_skip(tmp_path / 'alias', job / 'history')
     before = listing(job)
     rc, _ = run_cli(job, tmp_path / 'alias' / 'result.json')
     assert rc == 2 and listing(job) == before
@@ -345,7 +354,7 @@ def test_cli_refuses_unusable_result_paths(tmp_path):
     assert (job / 'request.json').read_bytes() == original
     victim = tmp_path / 'victim.txt'
     victim.write_text('keep')
-    (job / 'link.json').symlink_to(victim)
+    symlink_or_skip(job / 'link.json', victim)
     assert run_cli(job, job / 'link.json')[0] == 2 and victim.read_text() == 'keep'
     assert run_cli(job, tmp_path / 'missing-dir' / 'r.json')[0] == 2
     assert not (tmp_path / 'missing-dir').exists()

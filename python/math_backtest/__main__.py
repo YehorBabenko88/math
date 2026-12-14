@@ -19,6 +19,7 @@ import argparse
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 MAX_REQUEST_BYTES = 1 << 20
@@ -59,12 +60,22 @@ def _result_path_problem(result, request, history_dir):
 
 
 def _write_result(path, data):
-    fd = os.open(os.path.abspath(path),
-                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o644)
-    with os.fdopen(fd, 'wb') as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    # Replace the directory entry only after a complete durable write. Truncating
+    # an existing inode can corrupt input hardlinks and destroy prior evidence
+    # when a write/fsync fails halfway through.
+    target = os.path.abspath(path)
+    fd, temporary = tempfile.mkstemp(prefix='.math-result-', suffix='.tmp', dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def run_job(request_path, history_dir, result_path):

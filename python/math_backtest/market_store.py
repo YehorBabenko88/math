@@ -235,13 +235,19 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
         raise MarketHistoryError("INVALID_WINDOW","end_ms precedes start_ms")
     store = store or MemoryMarketStore()
     candles = []
-    for t, r in _rows(history, "candles_1m", start_ms, end_ms, minute=True):
+    for t, r in _rows(history, "candles_1m", None, None, minute=True):
         candles.append(Candle(symbol, "1m", t, _num(r.get("open"), "open"), _num(r.get("high"), "high"),
                               _num(r.get("low"), "low"), _num(r.get("close"), "close"),
                               _num(r.get("volume"), "volume"), _opt(r.get("turnover"), "turnover")))
+        candle = candles[-1]
+        if (not 0 < candle.low <= min(candle.open, candle.close) <= max(candle.open, candle.close) <= candle.high
+                or candle.volume < 0 or (candle.turnover is not None and candle.turnover < 0)):
+            raise MarketHistoryError("INVALID_OHLCV")
     aggregates = []
-    for t, r in _rows(history, "trade_aggregates_1m", start_ms, end_ms, minute=True):
+    for t, r in _rows(history, "trade_aggregates_1m", None, None, minute=True):
         buy, sell = _num(r.get("buy_volume"), "buy_volume"), _num(r.get("sell_volume"), "sell_volume")
+        if buy < 0 or sell < 0:
+            raise MarketHistoryError("INVALID_NUMBER", "trade_volume")
         count = r.get("trade_count")
         if type(count) is not int or count < 0:
             raise MarketHistoryError("INVALID_NUMBER", "trade_count")
@@ -250,7 +256,14 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
                            "vwap": None, "max_trade": None})
     series = {"mark_price": [], "index_price": [], "open_interest": [], "funding": [],
               "premium_index": [], "long_short_ratio": []}
-    for t, r in _rows(history, "derivatives", start_ms, end_ms, minute=False):
+    for t, r in _rows(history, "derivatives", None, None, minute=False):
+        for field in _DERIVATIVE_FIELDS:
+            if r.get(field) is None:
+                continue
+            number = _num(r[field], field)
+            if ((field in ('mark_price', 'index_price') and number <= 0)
+                    or (field in ('open_interest', 'long_short_buy_ratio', 'long_short_sell_ratio') and number < 0)):
+                raise MarketHistoryError("INVALID_NUMBER", field)
         extra = set(r) - {"open_time", *_DERIVATIVE_FIELDS}
         if extra:
             raise MarketHistoryError("UNKNOWN_FIELD", ",".join(sorted(extra)))
@@ -258,15 +271,18 @@ def load_market_history(history, store=None, *, start_ms=None, end_ms=None):
             series["premium_index"].append({"open_time": t, "value": _num(r["premium_index"], "premium_index")})
         if r.get("long_short_buy_ratio") is not None:
             buy = _num(r["long_short_buy_ratio"], "long_short_buy_ratio")
-            sell = _num(r.get("long_short_sell_ratio") or 0, "long_short_sell_ratio")
+            sell = _num(0 if r.get("long_short_sell_ratio") is None else r["long_short_sell_ratio"], "long_short_sell_ratio")
             series["long_short_ratio"].append({"open_time": t, "buy_ratio": buy, "sell_ratio": sell,
-                                               "long_short_ratio": buy / sell if sell else None})
+                                               "long_short_ratio": _num(buy / sell, "long_short_ratio") if sell else None})
         for dataset, column in (("mark_price", "mark_price"), ("index_price", "index_price"),
                                 ("open_interest", "open_interest"), ("funding", "funding_rate")):
             if r.get(column) is not None:
                 series[dataset].append({"open_time": t, "value": _num(r[column], column)})
     # Validate the entire document before changing the caller's store. A bad
     # derivative or aggregate must not leave otherwise valid candles behind.
+    candles = [c for c in candles if _in_range(c.open_time, start_ms, end_ms)]
+    aggregates = [r for r in aggregates if _in_range(r["open_time"], start_ms, end_ms)]
+    series = {key: [r for r in rows if _in_range(r["open_time"], start_ms, end_ms)] for key, rows in series.items()}
     store.add_candles(candles)
     store.add_rows(symbol, "public_trade_aggregates", aggregates)
     for dataset, rows in series.items():

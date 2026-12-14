@@ -236,7 +236,7 @@ def _decimal_str(value):
     if not math.isfinite(value):
         raise ValueError('non-finite metric')
     d = Decimal(repr(value))
-    return '0' if d == 0 else format(d.normalize(), 'f')
+    return '0' if d == 0 else format(d.normalize(Context(prec=1000)), 'f')
 
 
 def _variant_metrics(trades, capital):
@@ -252,7 +252,7 @@ def _variant_metrics(trades, capital):
     }
     if capital is not None:
         ratio = Context(prec=28).divide(Decimal(out['net_pnl']), capital)
-        out['return_on_capital'] = '0' if ratio == 0 else format(ratio.normalize(), 'f')
+        out['return_on_capital'] = '0' if ratio == 0 else format(ratio.normalize(Context(prec=28)), 'f')
     return out
 
 
