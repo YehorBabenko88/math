@@ -46,7 +46,7 @@ jobs:
         env:
           MATH_BACKTEST_TEST_POSTGRES_DSN: postgresql://math_test:math_test_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/math_universe_test
         run: python -I -m pytest -ra --junitxml=math-pytest.xml
-      - uses: actions/upload-artifact@ea165d8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:
           name: math-python-pg-${{ matrix.postgres }}-${{ github.sha }}
@@ -72,7 +72,7 @@ jobs:
           python scripts/install-ci-wheel.py
       - name: Run installed Math tests on Windows
         run: python -I -m pytest -ra --junitxml=math-pytest.xml
-      - uses: actions/upload-artifact@ea165d8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:
           name: math-python-windows-${{ github.sha }}
