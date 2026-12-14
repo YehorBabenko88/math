@@ -1,8 +1,119 @@
+"""``python -m math_backtest``: backtest worker, job enqueue and the Grid job entry point.
+
+``run-job`` (contract ``math.backtest.job.v1`` -> ``math.backtest.result.v1``,
+see ``math_backtest.contract``)::
+
+    python -m math_backtest run-job --request R --history-dir D --result OUT
+
+Reads ``R`` and ``D/<SYMBOL>.json`` (regular files, symlinks refused) and writes
+only ``OUT``. Exit codes:
+
+* 0: ``OUT`` written with ``status="COMPLETED"``.
+* 2: input refused; ``OUT`` written with ``status="FAILED"`` and an error code.
+  Also 2 with nothing written when ``OUT`` itself is unusable (inside the
+  history dir, the request path, a symlink, a directory, or its parent is
+  missing) or on command-line usage errors (argparse).
+* anything else: crash; the caller may retry.
+"""
 import argparse
 import os
+import stat
 import sys
+from pathlib import Path
 
-from .service import build_worker, enqueue, open_state
+MAX_REQUEST_BYTES = 1 << 20
+MAX_HISTORY_BYTES = 1 << 30
+
+
+def _read_regular(path, limit):
+    """Bytes of a regular, non-symlink file no larger than ``limit``; ``None`` if absent."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        raise OSError(f'not a regular file within size limit: {path}')
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(fd, 'rb') as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f'file exceeds size limit: {path}')
+    return data
+
+
+def _result_path_problem(result, request, history_dir):
+    result_abs = Path(os.path.abspath(result))
+    if os.path.islink(result_abs):
+        return 'result path is a symlink'
+    if result_abs.exists() and not result_abs.is_file():
+        return 'result path is not a regular file'
+    if not result_abs.parent.is_dir():
+        return 'result directory does not exist'
+    resolved = result_abs.parent.resolve() / result_abs.name
+    history = Path(history_dir).resolve()
+    if resolved == history or history in resolved.parents:
+        return 'result path is inside the history directory'
+    if resolved == Path(request).resolve():
+        return 'result path is the request path'
+    return None
+
+
+def _write_result(path, data):
+    fd = os.open(os.path.abspath(path),
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def run_job(request_path, history_dir, result_path):
+    """Implements ``run-job``; returns the process exit code."""
+    from .contract import (ContractError, canonical_result_bytes, failed_result, parse_json_strict,
+                           run_backtest, sha256_hex, validate_request)
+    problem = _result_path_problem(result_path, request_path, history_dir)
+    if problem:
+        print(f'run-job: refused --result: {problem}', file=sys.stderr)
+        return 2
+
+    def refuse(request, code, **kw):
+        _write_result(result_path, canonical_result_bytes(failed_result(request, code, **kw)))
+        print(f'run-job: FAILED {code}', file=sys.stderr)
+        return 2
+
+    try:
+        raw = _read_regular(request_path, MAX_REQUEST_BYTES)
+    except OSError:
+        raw = None
+    if raw is None:
+        return refuse(None, 'REQUEST_UNREADABLE', request_sha256=sha256_hex(b''))
+    try:
+        request = parse_json_strict(raw)
+    except ContractError as exc:
+        return refuse(None, exc.code, request_sha256=sha256_hex(raw))
+    try:
+        validate_request(request)
+    except ContractError as exc:
+        return refuse(request, exc.code)
+    histories = {}
+    for symbol in sorted(request['symbols']):
+        path = os.path.join(history_dir, f'{symbol}.json')
+        try:
+            data = _read_regular(path, MAX_HISTORY_BYTES)
+        except OSError:
+            return refuse(request, 'HISTORY_UNREADABLE')
+        if data is None:
+            return refuse(request, 'HISTORY_MISSING')
+        try:
+            histories[symbol] = parse_json_strict(data)
+        except ContractError:
+            return refuse(request, 'HISTORY_INVALID')
+    result = run_backtest(request, histories)
+    _write_result(result_path, canonical_result_bytes(result))
+    if result['status'] != 'COMPLETED':
+        print(f"run-job: FAILED {result['error']}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def main(argv=None):
@@ -13,7 +124,14 @@ def main(argv=None):
     q.add_argument("symbol")
     q.add_argument("strategy_id")
     q.add_argument("strategy_version")
+    r = sub.add_parser("run-job", help="run one math.backtest.job.v1 request (Grid job math.backtest.v1)")
+    r.add_argument("--request", required=True)
+    r.add_argument("--history-dir", required=True)
+    r.add_argument("--result", required=True)
     args = parser.parse_args(argv)
+    if args.command == "run-job":
+        return run_job(args.request, args.history_dir, args.result)
+    from .service import build_worker, enqueue, open_state
     root = os.environ.get("MATH_BACKTEST_ROOT", "backtest")
     dsn = os.environ.get("MATH_BACKTEST_POSTGRES_DSN")
     if args.command == "enqueue":

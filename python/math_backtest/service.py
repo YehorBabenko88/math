@@ -27,6 +27,8 @@ Configuration (environment):
 
 Run: ``python -m math_backtest worker`` or enqueue with
 ``python -m math_backtest enqueue SYMBOL STRATEGY_ID VERSION``.
+Single jobs scheduled by Grid (``math.backtest.job.v1``) do not use this
+worker: ``python -m math_backtest run-job`` (see ``math_backtest.contract``).
 """
 from __future__ import annotations
 
@@ -44,16 +46,8 @@ from .runtime.lifecycle import Lifecycle
 from .runtime.logging import build_logger
 from .runtime.system_resources import snapshot
 from .runtime.worker import WorkerRuntime
-from .strategies.base import StrategyDefinition
-from .strategies.builtin.legacy_grid import LegacyGridStrategy
-from .strategies.registry import StrategyRegistry
-
-
-def default_registry():
-    registry = StrategyRegistry()
-    registry.register(StrategyDefinition(LegacyGridStrategy.id, LegacyGridStrategy.version,
-                                         LegacyGridStrategy.requirements, LegacyGridStrategy))
-    return registry
+# ``default_registry`` moved to ``strategies.registry``; re-exported here for callers.
+from .strategies.registry import default_registry  # noqa: F401
 
 
 def results_path(root):

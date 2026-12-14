@@ -6,26 +6,26 @@ class Cursor:
     def __exit__(self,*a):pass
     def execute(self,sql,args=None):
         s=" ".join(sql.split());self.rowcount=0;self.result=None
-        if s.startswith("SELECT holder,epoch,expires_at FROM strattester_brain_lease WHERE singleton=TRUE"):
+        if s.startswith("SELECT holder,epoch,expires_at FROM math_backtest_brain_lease WHERE singleton=TRUE"):
             self.result=self.con.lease
-        elif s.startswith("UPDATE strattester_brain_lease SET holder"):
+        elif s.startswith("UPDATE math_backtest_brain_lease SET holder"):
             holder,epoch,expires=args;self.con.lease=(holder,epoch,expires);self.rowcount=1
-        elif s.startswith("UPDATE strattester_brain_lease SET expires_at"):
+        elif s.startswith("UPDATE math_backtest_brain_lease SET expires_at"):
             exp,holder,epoch,now=args
             if self.con.lease and self.con.lease[0]==holder and self.con.lease[1]==epoch and self.con.lease[2]>now:
                 self.con.lease=(holder,epoch,exp);self.rowcount=1
-        elif s.startswith("SELECT sequence,event_id,payload_hash,payload FROM strattester_learning_log"):
+        elif s.startswith("SELECT sequence,event_id,payload_hash,payload FROM math_backtest_learning_log"):
             self.result=self.con.log.get(tuple(args))
-        elif s.startswith("INSERT INTO strattester_learning_log"):
+        elif s.startswith("INSERT INTO math_backtest_learning_log"):
             event,decision,horizon,payload,digest,_=args;self.con.seq+=1
             import json
             self.con.log[(decision,horizon)]=(self.con.seq,event,digest,json.loads(payload));self.result=(self.con.seq,);self.rowcount=1
-        elif s.startswith("INSERT INTO strattester_learning_events"):
+        elif s.startswith("INSERT INTO math_backtest_learning_events"):
             event,decision,horizon,_,_=args
             key=(decision,horizon)
             if key not in self.con.events:
                 self.con.events[key]=event;self.rowcount=1
-        elif s.startswith("SELECT 1 FROM strattester_learning_events"):
+        elif s.startswith("SELECT 1 FROM math_backtest_learning_events"):
             self.result=(1,) if tuple(args) in self.con.events else None
     def fetchone(self):return self.result
 

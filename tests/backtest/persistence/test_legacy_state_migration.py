@@ -1,0 +1,265 @@
+"""Renamed backtest state tables and the read-only copy of legacy ``strattester_*`` state rows.
+
+``strattester_{nodes,brain_lease,membership,learning_events,learning_log}`` are
+``math_backtest_{...}`` in Math (owner decision). Unit tests use a fake
+connection that interprets the copier's SQL over in-memory tables and records
+every statement. ``test_postgres_*`` run only with ``MATH_BACKTEST_TEST_POSTGRES_DSN``
+(throwaway schema per test, only that schema is dropped).
+"""
+import inspect
+import os
+import re
+import uuid
+
+import pytest
+
+import math_backtest.persistence.postgres_state_store as pg_module
+from math_backtest.persistence.legacy_jobs import (LEGACY_STATE_TABLES, STATE_RECEIPT_SCHEMA,
+                                                   migrate_legacy_state)
+
+RENAMED = ('nodes', 'brain_lease', 'membership', 'learning_events', 'learning_log')
+TARGET_DEFAULTS = {
+    'math_backtest_nodes': {'meta': {}, 'generation': 0},
+    'math_backtest_learning_events': {'meta': {}, 'status': 'APPLIED', 'claimed_at': None},
+}
+UNIQUE = {  # extra unique keys in the target (ON CONFLICT DO NOTHING honours all of them)
+    'math_backtest_learning_events': (('decision_id', 'horizon'),),
+    'math_backtest_learning_log': (('event_id',), ('decision_id', 'horizon')),
+}
+
+
+class Cursor:
+    def __init__(self, con):
+        self.con = con; self.rowcount = 0; self.result = []
+
+    def __enter__(self): return self
+
+    def __exit__(self, *a): pass
+
+    def fetchone(self): return self.result[0]
+
+    def fetchall(self): return list(self.result)
+
+    def execute(self, sql, args=None):
+        con = self.con
+        con.sql.append(sql)
+        flat = ' '.join(sql.split())
+        if flat.startswith(('SET TRANSACTION', 'CREATE TABLE', 'ALTER TABLE')):
+            return
+        if flat.startswith('INSERT INTO math_backtest_brain_lease(singleton,holder,epoch,expires_at) VALUES'):
+            con.tables.setdefault('math_backtest_brain_lease', {}).setdefault(
+                True, {'singleton': True, 'holder': '', 'epoch': 0, 'expires_at': 0}); return
+        if flat.startswith('INSERT INTO math_backtest_membership(singleton,generation,members) VALUES'):
+            con.tables.setdefault('math_backtest_membership', {}).setdefault(
+                True, {'singleton': True, 'generation': 0, 'members': []}); return
+        m = re.match(r"SELECT to_regclass\('(\w+)'\) IS NOT NULL", flat)
+        if m:
+            self.result = [(m.group(1) in con.tables,)]; return
+        if flat.startswith('SELECT attname FROM pg_attribute'):
+            self.result = [(c,) for c in con.columns[args[0]]]; return
+        m = re.match(r'SELECT count\(\*\) FROM (\w+)$', flat)
+        if m:
+            self.result = [(len(con.tables[m.group(1)]),)]; return
+        m = re.match(r'INSERT INTO (\w+)\(([\w,]+)\) SELECT [\w,]+ FROM (\w+) ORDER BY (\w+) (.*)$', flat)
+        if m:
+            target, cols, legacy, key, tail = m.group(1), m.group(2).split(','), m.group(3), m.group(4), m.group(5)
+            rows = con.tables.setdefault(target, {})
+            self.rowcount = 0
+            for k in sorted(con.tables[legacy], key=str):
+                src = con.tables[legacy][k]
+                new = {**TARGET_DEFAULTS.get(target, {}), **{c: src[c] for c in cols}}
+                if k in rows:
+                    if 'DO UPDATE' in tail:
+                        cur = rows[k]
+                        untouched = (cur['holder'] == '' and cur['epoch'] == 0) if 'brain_lease' in target \
+                            else cur['generation'] == 0
+                        if untouched:
+                            rows[k] = {**cur, **{c: src[c] for c in cols}}; self.rowcount += 1
+                    continue
+                if any(all(r[u] == new[u] for u in uniq) for uniq in UNIQUE.get(target, ()) for r in rows.values()):
+                    continue
+                rows[k] = new; self.rowcount += 1
+            return
+        if flat.startswith('SELECT setval('):
+            con.sequence = max(con.tables['math_backtest_learning_log'] or [0]) + 1; return
+        m = re.match(r'SELECT l\.(\w+) FROM (\w+) l JOIN (\w+) m ON m\.\w+=l\.\w+ WHERE (.*) ORDER BY', flat)
+        if m:
+            key, legacy, target = m.group(1), m.group(2), m.group(3)
+            cols = re.findall(r'm\.(\w+) IS DISTINCT FROM', m.group(4))
+            self.result = [(k,) for k in sorted(con.tables[legacy], key=str) if k in con.tables.get(target, {})
+                           and any(con.tables[target][k][c] != con.tables[legacy][k][c] for c in cols)]
+            return
+        raise AssertionError(f'unexpected SQL: {flat}')
+
+
+class Con:
+    def __init__(self, tables=None, columns=None):
+        self.tables = tables or {}; self.columns = columns or {}; self.sql = []
+        self.commits = 0; self.rollbacks = 0; self.sequence = None
+
+    def cursor(self): return Cursor(self)
+
+    def commit(self): self.commits += 1
+
+    def rollback(self): self.rollbacks += 1
+
+
+FULL_COLUMNS = {legacy: list(cols) for legacy, _t, _k, cols, _r, _s in LEGACY_STATE_TABLES}
+
+
+def legacy_tables():
+    return {
+        'strattester_nodes': {'n1': {'node_id': 'n1', 'last_seen': 5.0, 'meta': {'a': 1}, 'generation': 3},
+                              'n2': {'node_id': 'n2', 'last_seen': 6.0, 'meta': {}, 'generation': 1}},
+        'strattester_brain_lease': {True: {'singleton': True, 'holder': 'n1', 'epoch': 7, 'expires_at': 9.0}},
+        'strattester_membership': {True: {'singleton': True, 'generation': 4, 'members': ['n1', 'n2']}},
+        'strattester_learning_events': {'e1': {'event_id': 'e1', 'decision_id': 'd1', 'horizon': '1h',
+                                               'applied_at': 1.0, 'meta': {}, 'status': 'APPLIED', 'claimed_at': None}},
+        'strattester_learning_log': {1: {'sequence': 1, 'event_id': 'e1', 'decision_id': 'd1', 'horizon': '1h',
+                                         'payload': {'x': 1}, 'payload_hash': 'h1', 'created_at': 1.0},
+                                     2: {'sequence': 2, 'event_id': 'e2', 'decision_id': 'd2', 'horizon': '1h',
+                                         'payload': {'x': 2}, 'payload_hash': 'h2', 'created_at': 2.0}},
+    }
+
+
+def snapshot(tables, prefix):
+    import copy
+    return copy.deepcopy({k: v for k, v in tables.items() if k.startswith(prefix)})
+
+
+def writes_legacy(sql):
+    return re.search(r'\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|DROP|TRUNCATE|ALTER\s+TABLE|CREATE\s+TABLE(\s+IF\s+NOT\s+EXISTS)?)'
+                     r'\s+(TABLE\s+)?(IF\s+EXISTS\s+)?strattester_\w+', sql, re.I) is not None
+
+
+def by_table(receipt):
+    return {t['legacy_table']: t for t in receipt['tables']}
+
+
+def test_store_uses_only_math_backtest_state_tables():
+    source = inspect.getsource(pg_module)
+    for name in RENAMED:
+        assert not re.search(rf'\bstrattester_{name}\b', source), name
+        assert re.search(rf'CREATE TABLE IF NOT EXISTS math_backtest_{name}\(', source), name
+    # SQL never names a legacy table (docstrings of the migrate_* methods may).
+    assert not re.search(r'(FROM|INTO|UPDATE|EXISTS|TABLE|JOIN)\s+strattester_', source)
+
+
+def test_no_legacy_tables_is_a_noop_receipt():
+    con = Con()
+    receipt = migrate_legacy_state(con)
+    assert receipt['schema'] == STATE_RECEIPT_SCHEMA and con.commits == 1
+    assert [t['legacy_table'] for t in receipt['tables']] == [f'strattester_{n}' for n in RENAMED]
+    assert all(t['legacy_present'] is False and t['copied'] == 0 for t in receipt['tables'])
+    assert con.sql[0] == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'
+    assert not any(k.startswith('strattester_') for k in con.tables)
+
+
+def test_copy_is_read_only_idempotent_and_reports_conflicts():
+    tables = legacy_tables()
+    # The Math side already advanced node n2 and the brain lease; it must win.
+    tables['math_backtest_nodes'] = {'n2': {'node_id': 'n2', 'last_seen': 60.0, 'meta': {}, 'generation': 9}}
+    tables['math_backtest_brain_lease'] = {True: {'singleton': True, 'holder': 'm1', 'epoch': 11, 'expires_at': 99.0}}
+    con = Con(tables, FULL_COLUMNS)
+    legacy_before = snapshot(tables, 'strattester_')
+    first = by_table(migrate_legacy_state(con))
+    assert (first['strattester_nodes']['copied'], first['strattester_nodes']['already_present']) == (1, 1)
+    assert first['strattester_nodes']['conflicting_keys'] == ['n2']
+    assert con.tables['math_backtest_nodes']['n2']['generation'] == 9
+    assert con.tables['math_backtest_nodes']['n1'] == tables['strattester_nodes']['n1']
+    assert first['strattester_brain_lease']['copied'] == 0
+    assert first['strattester_brain_lease']['conflicting_keys'] == [True]
+    assert con.tables['math_backtest_brain_lease'][True]['epoch'] == 11
+    # membership target was only the seeded default row: legacy state is taken over
+    assert first['strattester_membership']['copied'] == 1
+    assert con.tables['math_backtest_membership'][True]['members'] == ['n1', 'n2']
+    assert first['strattester_learning_log']['copied'] == 2 and con.sequence == 3
+    assert first['strattester_learning_events']['copied'] == 1
+    second = by_table(migrate_legacy_state(con))
+    assert all(t['copied'] == 0 and t['already_present'] == t['legacy_rows'] for t in second.values())
+    assert snapshot(con.tables, 'strattester_') == legacy_before
+    assert not any(writes_legacy(sql) for sql in con.sql)
+    assert con.commits == 2 and con.rollbacks == 0
+
+
+def test_singleton_default_row_is_replaced_but_advanced_row_is_not():
+    tables = {'strattester_brain_lease': legacy_tables()['strattester_brain_lease']}
+    con = Con(tables, FULL_COLUMNS)
+    receipt = by_table(migrate_legacy_state(con))
+    assert receipt['strattester_brain_lease']['copied'] == 1
+    assert con.tables['math_backtest_brain_lease'][True] == tables['strattester_brain_lease'][True]
+    assert receipt['strattester_brain_lease']['conflicting_keys'] == []
+
+
+def test_older_legacy_schema_copies_only_existing_columns():
+    tables = {'strattester_nodes': {'n1': {'node_id': 'n1', 'last_seen': 5.0, 'meta': {'a': 1}}},
+              'strattester_learning_events': {'e1': {'event_id': 'e1', 'decision_id': 'd1', 'horizon': '1h',
+                                                     'applied_at': 1.0, 'meta': {}}}}
+    columns = {'strattester_nodes': ['node_id', 'last_seen', 'meta'],
+               'strattester_learning_events': ['event_id', 'decision_id', 'horizon', 'applied_at', 'meta']}
+    con = Con(tables, columns)
+    migrate_legacy_state(con)
+    assert con.tables['math_backtest_nodes']['n1']['generation'] == 0
+    assert con.tables['math_backtest_learning_events']['e1']['status'] == 'APPLIED'
+    inserts = [s for s in con.sql if s.startswith('INSERT INTO math_backtest_nodes(')]
+    assert inserts and 'generation' not in inserts[0]
+
+
+def test_legacy_table_missing_required_column_rolls_back():
+    con = Con({'strattester_learning_log': {}}, {'strattester_learning_log': ['sequence', 'event_id']})
+    with pytest.raises(ValueError, match='LEGACY_COLUMNS_MISSING'):
+        migrate_legacy_state(con)
+    assert con.rollbacks == 1 and con.commits == 0
+
+
+def test_unique_key_collision_in_log_is_not_overwritten():
+    tables = legacy_tables()
+    tables['math_backtest_learning_log'] = {
+        5: {'sequence': 5, 'event_id': 'e2', 'decision_id': 'd2', 'horizon': '1h', 'payload': {'new': 1},
+            'payload_hash': 'z', 'created_at': 9.0}}
+    con = Con(tables, FULL_COLUMNS)
+    receipt = by_table(migrate_legacy_state(con))['strattester_learning_log']
+    assert (receipt['copied'], receipt['already_present']) == (1, 1)
+    assert con.tables['math_backtest_learning_log'][5]['payload'] == {'new': 1}
+    assert 2 not in con.tables['math_backtest_learning_log']
+
+
+DSN = os.environ.get('MATH_BACKTEST_TEST_POSTGRES_DSN')
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+def test_postgres_legacy_state_copy_is_read_only_and_idempotent():
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_state_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_nodes(node_id TEXT PRIMARY KEY,last_seen DOUBLE PRECISION NOT NULL,'
+                      "meta JSONB NOT NULL DEFAULT '{}'::jsonb)")
+        admin.execute(f"INSERT INTO {schema}.strattester_nodes VALUES ('n1',5,'{{}}'::jsonb)")
+        admin.execute(f'CREATE TABLE {schema}.strattester_learning_log(sequence BIGSERIAL PRIMARY KEY,event_id TEXT NOT NULL UNIQUE,'
+                      'decision_id TEXT NOT NULL,horizon TEXT NOT NULL,payload JSONB NOT NULL,payload_hash TEXT NOT NULL,'
+                      'created_at DOUBLE PRECISION NOT NULL,UNIQUE(decision_id,horizon))')
+        admin.execute(f"INSERT INTO {schema}.strattester_learning_log VALUES (7,'e1','d1','1h','{{}}'::jsonb,'h',1)")
+        before = [admin.execute(f'SELECT * FROM {schema}.{t} ORDER BY 1').fetchall()
+                  for t in ('strattester_nodes', 'strattester_learning_log')]
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            first = by_table(store.migrate_legacy_state())
+            assert first['strattester_nodes']['copied'] == 1 and first['strattester_learning_log']['copied'] == 1
+            assert first['strattester_brain_lease']['legacy_present'] is False
+            second = by_table(store.migrate_legacy_state())
+            assert all(t['copied'] == 0 for t in second.values())
+        finally:
+            store.close()
+        after = [admin.execute(f'SELECT * FROM {schema}.{t} ORDER BY 1').fetchall()
+                 for t in ('strattester_nodes', 'strattester_learning_log')]
+        assert after == before
+        nxt = admin.execute(f"SELECT nextval(pg_get_serial_sequence('{schema}.math_backtest_learning_log','sequence'))").fetchone()[0]
+        assert nxt == 8
+        assert admin.execute(f'SELECT generation FROM {schema}.math_backtest_nodes').fetchall() == [(0,)]
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()

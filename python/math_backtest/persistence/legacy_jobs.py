@@ -1,4 +1,12 @@
-"""One-way, read-only copy of legacy ``strattester_jobs`` rows into ``math_backtest_jobs``.
+"""One-way, read-only copy of legacy ``strattester_*`` rows into the ``math_backtest_*`` tables.
+
+``migrate_legacy_jobs`` handles the job table; ``migrate_legacy_state`` the
+other backtest state tables renamed from Strattester names (owner decision):
+``strattester_{nodes,brain_lease,membership,learning_events,learning_log}`` ->
+``math_backtest_{...}``. Both follow the same rules (below); ``migrate_legacy_state``
+additionally copies only the columns the legacy table actually has (older
+legacy tables lack later columns, which then take the target defaults) and
+refuses a legacy table that lacks a required column.
 
 The backtest job table was ``strattester_jobs`` in Strattester and in Grid's
 ``grid/backtest``; in Math it is ``math_backtest_jobs`` (owner decision D7).
@@ -64,6 +72,99 @@ def migrate_legacy_jobs(con):
                            'conflicting_ids': conflicts}
         con.commit()
         return receipt
+    except Exception:
+        con.rollback()
+        raise
+
+
+STATE_RECEIPT_SCHEMA = 'math.backtest.legacy-state-migration.v1'
+
+# (legacy, target, key, target columns in order, required legacy columns, singleton)
+LEGACY_STATE_TABLES = (
+    ('strattester_nodes', 'math_backtest_nodes', 'node_id',
+     ('node_id', 'last_seen', 'meta', 'generation'), ('node_id', 'last_seen'), False),
+    ('strattester_brain_lease', 'math_backtest_brain_lease', 'singleton',
+     ('singleton', 'holder', 'epoch', 'expires_at'), ('singleton', 'holder', 'epoch', 'expires_at'), True),
+    ('strattester_membership', 'math_backtest_membership', 'singleton',
+     ('singleton', 'generation', 'members'), ('singleton', 'generation', 'members'), True),
+    ('strattester_learning_events', 'math_backtest_learning_events', 'event_id',
+     ('event_id', 'decision_id', 'horizon', 'applied_at', 'meta', 'status', 'claimed_at'),
+     ('event_id', 'decision_id', 'horizon', 'applied_at'), False),
+    ('strattester_learning_log', 'math_backtest_learning_log', 'sequence',
+     ('sequence', 'event_id', 'decision_id', 'horizon', 'payload', 'payload_hash', 'created_at'),
+     ('sequence', 'event_id', 'decision_id', 'horizon', 'payload', 'payload_hash', 'created_at'), False),
+)
+
+# A singleton target row is replaced only while it still holds the value the
+# store seeds it with (never advanced by a Math node); otherwise the Math row
+# wins and the legacy row is reported as a conflict.
+_SINGLETON_UNTOUCHED = {
+    'math_backtest_brain_lease': "math_backtest_brain_lease.holder='' AND math_backtest_brain_lease.epoch=0",
+    'math_backtest_membership': 'math_backtest_membership.generation=0',
+}
+
+LEGACY_COLUMNS_SQL = ('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(%s) '
+                      'AND attnum>0 AND NOT attisdropped ORDER BY attnum')
+
+
+def _state_table_sql(legacy, target, key, columns, singleton):
+    cols = ','.join(columns)
+    copy = f'INSERT INTO {target}({cols}) SELECT {cols} FROM {legacy} ORDER BY {key} '
+    if singleton:
+        updates = ','.join(f'{c}=excluded.{c}' for c in columns if c != key)
+        copy += f'ON CONFLICT({key}) DO UPDATE SET {updates} WHERE {_SINGLETON_UNTOUCHED[target]}'
+    else:
+        copy += 'ON CONFLICT DO NOTHING'
+    differs = ' OR '.join(f'm.{c} IS DISTINCT FROM l.{c}' for c in columns)
+    conflicts = (f'SELECT l.{key} FROM {legacy} l JOIN {target} m ON m.{key}=l.{key} '
+                 f'WHERE {differs} ORDER BY l.{key}')
+    return copy, conflicts
+
+
+def migrate_legacy_state(con):
+    """Copy legacy ``strattester_*`` state rows into ``math_backtest_*``; return a receipt.
+
+    One transaction (REPEATABLE READ) for all tables; the legacy tables are
+    only read (``to_regclass``, ``pg_attribute``, ``SELECT``). Idempotent:
+    rows already present (same key or another unique key) are left untouched.
+    After copying ``learning_log`` the target's ``sequence`` is advanced past
+    the highest copied value so new appends cannot collide.
+    """
+    from math_backtest.persistence.postgres_state_store import SCHEMA_SQL
+    try:
+        tables = []
+        with con.cursor() as cur:
+            cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            for statement in SCHEMA_SQL:
+                cur.execute(statement)
+            for legacy, target, key, columns, required, singleton in LEGACY_STATE_TABLES:
+                cur.execute(f"SELECT to_regclass('{legacy}') IS NOT NULL")
+                if not bool(cur.fetchone()[0]):
+                    tables.append({'legacy_table': legacy, 'target_table': target, 'legacy_present': False,
+                                   'legacy_rows': 0, 'copied': 0, 'already_present': 0,
+                                   'conflicting_keys': []})
+                    continue
+                cur.execute(LEGACY_COLUMNS_SQL, (legacy,))
+                present = {row[0] for row in cur.fetchall()}
+                missing = [c for c in required if c not in present]
+                if missing:
+                    raise ValueError(f'LEGACY_COLUMNS_MISSING: {legacy}: {",".join(missing)}')
+                copy_cols = tuple(c for c in columns if c in present)
+                copy_sql, conflicts_sql = _state_table_sql(legacy, target, key, copy_cols, singleton)
+                cur.execute(f'SELECT count(*) FROM {legacy}')
+                legacy_rows = int(cur.fetchone()[0])
+                cur.execute(copy_sql)
+                copied = int(cur.rowcount)
+                if target == 'math_backtest_learning_log':
+                    cur.execute("SELECT setval(pg_get_serial_sequence('math_backtest_learning_log','sequence'),"
+                                'COALESCE((SELECT max(sequence) FROM math_backtest_learning_log),0)+1,false)')
+                cur.execute(conflicts_sql)
+                conflicts = [row[0] for row in cur.fetchall()]
+                tables.append({'legacy_table': legacy, 'target_table': target, 'legacy_present': True,
+                               'legacy_rows': legacy_rows, 'copied': copied,
+                               'already_present': legacy_rows - copied, 'conflicting_keys': conflicts})
+        con.commit()
+        return {'schema': STATE_RECEIPT_SCHEMA, 'tables': tables}
     except Exception:
         con.rollback()
         raise
