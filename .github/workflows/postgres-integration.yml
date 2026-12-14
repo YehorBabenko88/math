@@ -102,7 +102,7 @@ jobs:
         env:
           SOURCE_IDENTITY_RECEIPT: ${{ runner.temp }}/math-source-before.json
         run: node scripts/ci-provenance.mjs
-      - uses: actions/upload-artifact@ea165d8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-provenance-${{ github.run_id }}-${{ github.run_attempt }}-windows-native-${{ matrix.node }}
           path: release-provenance.json
