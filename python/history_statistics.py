@@ -36,6 +36,8 @@ def _indexed(observations):
     for identifier, value in observations:
         if identifier is None:
             continue
+        if type(identifier) not in (int, str):
+            raise ValueError("unsupported observation identifier type")
         if identifier in result:
             raise ValueError("duplicate observation identifier in paired bootstrap")
         result[identifier] = _finite_observation(value)
@@ -48,7 +50,9 @@ def paired_observation_bootstrap(base, variant, runs=1000, seed=17):
         raise ValueError("runs must be a positive integer")
     b = _indexed(base)
     v = _indexed(variant)
-    ids = sorted(set(b) & set(v), key=str)
+    # Preserve legacy lexical order, with an explicit type tie-breaker.
+    # Python hash iteration is not stable for mixed IDs such as 1 and "1".
+    ids = sorted(set(b) & set(v), key=lambda identifier: (str(identifier), type(identifier) is str))
     if len(ids) < 2:
         return {"paired": len(ids), "delta_mean": None, "ci95": None}
     diffs = [v[i] - b[i] for i in ids]
