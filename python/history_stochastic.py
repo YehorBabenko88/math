@@ -28,9 +28,22 @@ def markov_transition_matrix(states):
 
 def spectral_band_power(values,bands=((0.0,.1),(.1,.3),(.3,.5))):
     """Small dependency-free periodogram on normalized Nyquist frequency [0,.5]."""
-    x=[float(v) for v in values]
+    from math import frexp, isfinite, ldexp
+    try:
+        x=[float(v) for v in values]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('SPECTRAL_FINITE_BINARY64_REQUIRED') from exc
+    if any(not isfinite(v) for v in x):
+        raise ValueError('SPECTRAL_FINITE_BINARY64_REQUIRED')
     n=len(x)
     if n<8:return []
+    # Shares are homogeneous of degree zero. Scale by a power of two
+    # before centering and squaring to avoid overflow and false zero power
+    # for uniformly extreme finite binary64 amplitudes.
+    scale=max(abs(v) for v in x)
+    if scale:
+        exponent=frexp(scale)[1]
+        x=[ldexp(v,-exponent) for v in x]
     m=mean(x); x=[v-m for v in x]; out=[]
     powers=[]
     for k in range(1,n//2+1):
