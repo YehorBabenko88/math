@@ -1,6 +1,28 @@
 from __future__ import annotations
 from pathlib import Path
-import json,sqlite3,time
+import json,sqlite3,time,re
+
+
+def _scientific_identity(identity, job_id, lease_token, node_generation):
+    if identity is None:
+        return None
+    keys={'request_sha256','history_sha256','variant_id','result_sha256'}
+    if type(identity) is not dict or set(identity)!=keys:
+        raise ValueError('invalid scientific identity fields')
+    for key in ('request_sha256','history_sha256','result_sha256'):
+        if type(identity[key]) is not str or re.fullmatch(r'[0-9a-f]{64}',identity[key]) is None:
+            raise ValueError('invalid scientific digest')
+    variant=identity['variant_id']
+    if type(variant) is not str or not variant.strip() or len(variant)>256:
+        raise ValueError('invalid scientific variant')
+    if type(job_id) is not str or not job_id.strip() or type(lease_token) is not int or lease_token<=0 or type(node_generation) is not int or node_generation<0:
+        raise ValueError('scientific identity requires explicit job and fence')
+    return json.dumps(identity,sort_keys=True,separators=(',',':'),allow_nan=False)
+
+
+def _publication(row):
+    return dict(zip(('run_id','symbol','strategy_id','strategy_version','created_at','metrics','job_id','lease_token','node_generation','scientific_identity'),
+                    (*row[:5],json.loads(row[5]),*row[6:9],json.loads(row[9]))))
 
 class ResultStore:
     def __init__(self,path,con): self.path=Path(path); self.con=con
@@ -17,6 +39,7 @@ class ResultStore:
         if 'job_id' not in cols: con.execute('ALTER TABLE research_results ADD COLUMN job_id TEXT')
         if 'lease_token' not in cols: con.execute('ALTER TABLE research_results ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0')
         if 'node_generation' not in cols: con.execute('ALTER TABLE research_results ADD COLUMN node_generation INTEGER NOT NULL DEFAULT 0')
+        if 'scientific_identity' not in cols: con.execute('ALTER TABLE research_results ADD COLUMN scientific_identity TEXT')
         con.execute('CREATE INDEX IF NOT EXISTS ix_results_latest ON research_results(symbol,strategy_id,created_at DESC)')
         con.execute('''CREATE TABLE IF NOT EXISTS staged_research_results(
             stage_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,symbol TEXT NOT NULL,strategy_id TEXT NOT NULL,
@@ -25,6 +48,7 @@ class ResultStore:
         if 'job_id' not in staged_cols:con.execute('ALTER TABLE staged_research_results ADD COLUMN job_id TEXT')
         if 'lease_token' not in staged_cols:con.execute('ALTER TABLE staged_research_results ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0')
         if 'node_generation' not in staged_cols:con.execute('ALTER TABLE staged_research_results ADD COLUMN node_generation INTEGER NOT NULL DEFAULT 0')
+        if 'scientific_identity' not in staged_cols: con.execute('ALTER TABLE staged_research_results ADD COLUMN scientific_identity TEXT')
         con.commit(); return cls(p,con)
     def put(self,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None):
         created_at=time.time() if created_at is None else float(created_at)
@@ -38,48 +62,56 @@ class ResultStore:
                 (run_id,symbol,strategy_id,strategy_version,created_at,json.dumps(metrics,sort_keys=True)))
             if cursor.rowcount!=1:
                 raise ValueError('legacy write cannot replace a fenced result')
-    def stage(self,stage_id,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None,job_id=None,lease_token=0,node_generation=0):
+    def stage(self,stage_id,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None,job_id=None,lease_token=0,node_generation=0,*,scientific_identity=None):
         created_at=time.time() if created_at is None else float(created_at)
+        identity=_scientific_identity(scientific_identity,job_id,lease_token,node_generation)
+        values=(run_id,symbol,strategy_id,strategy_version,created_at,json.dumps(metrics,sort_keys=True,allow_nan=identity is None),job_id,int(lease_token),int(node_generation),identity)
         with self.con:
-            self.con.execute('''INSERT OR REPLACE INTO staged_research_results
-                (stage_id,run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation)
-                VALUES(?,?,?,?,?,?,?,?,?,?)''',
-                (stage_id,run_id,symbol,strategy_id,strategy_version,created_at,json.dumps(metrics,sort_keys=True),job_id,int(lease_token),int(node_generation)))
+            cursor=self.con.execute('''INSERT INTO staged_research_results
+                (stage_id,run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation,scientific_identity)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stage_id) DO NOTHING''',(stage_id,*values))
+            if cursor.rowcount==0:
+                existing=self.con.execute('SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation,scientific_identity FROM staged_research_results WHERE stage_id=?',(stage_id,)).fetchone()
+                if existing[:4]+existing[5:]!=values[:4]+values[5:]:
+                    raise ValueError('conflicting stage identity or payload')
 
-    def promote(self,stage_id,lease_validator):
-        """Publish a staged result only while its external job lease is valid."""
+    def promote(self,stage_id,lease_validator,*,scientific_validator=None,_recovery_validator=None):
+        """Publish under the existing lease and, for bound rows, exact scientific validation."""
         with self.con:
             if not self.con.in_transaction:
                 self.con.execute('BEGIN IMMEDIATE')
-            row=self.con.execute('SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation FROM staged_research_results WHERE stage_id=?',(stage_id,)).fetchone()
+            row=self.con.execute('SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation,scientific_identity FROM staged_research_results WHERE stage_id=?',(stage_id,)).fetchone()
             if row is None: return False
-            if not lease_validator():
+            if row[9] is not None and scientific_validator is None:
+                raise ValueError('scientific publication validator required')
+            valid=lease_validator() if _recovery_validator is None else _recovery_validator(row[6],int(row[7] or 0),int(row[8] or 0))
+            if not valid or (row[9] is not None and scientific_validator(_publication(row)) is not True):
                 self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
                 return False
-            existing=self.con.execute('''SELECT job_id,lease_token,node_generation,metrics FROM research_results
+            existing=self.con.execute('''SELECT job_id,lease_token,node_generation,metrics,scientific_identity,created_at FROM research_results
                 WHERE run_id=? AND symbol=? AND strategy_id=? AND strategy_version=?''',row[:4]).fetchone()
             if existing is not None:
-                job,token,generation,metrics=existing
-                if job is not None and job!=row[6] or int(token or 0)>int(row[7] or 0):
+                job,token,generation,metrics,identity,published_at=existing
+                if (job is not None and job!=row[6]) or int(token or 0)>int(row[7] or 0) or (identity is not None and (identity!=row[9] or metrics!=row[5])) or (job is not None and identity is None and row[9] is not None):
                     self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
                     return False
                 if job is not None and int(token or 0)==int(row[7] or 0):
                     self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
-                    # Exact retry is harmless and preserves the original publication time.
                     return int(generation or 0)==int(row[8] or 0) and metrics==row[5]
+                if identity is not None:
+                    row=(*row[:4],published_at,*row[5:])
             self.con.execute('''INSERT OR REPLACE INTO research_results
-                (run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation)
-                VALUES(?,?,?,?,?,?,?,?,?)''',row)
+                (run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation,scientific_identity)
+                VALUES(?,?,?,?,?,?,?,?,?,?)''',row)
             self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
             return True
 
-    def recover_staged(self,lease_validator):
-        """Revalidate every crash-left stage; never publish merely because it survived reboot."""
-        rows=self.con.execute('SELECT stage_id,job_id,lease_token,node_generation FROM staged_research_results ORDER BY stage_id').fetchall()
+    def recover_staged(self,lease_validator,*,scientific_validator=None):
+        """Revalidate the row actually locked by promotion, not a stale scan snapshot."""
+        rows=self.con.execute('SELECT stage_id FROM staged_research_results ORDER BY stage_id').fetchall()
         promoted=discarded=0
-        for stage_id,job_id,lease_token,node_generation in rows:
-            valid=lambda j=job_id,t=lease_token,g=node_generation: bool(lease_validator(j,int(t or 0),int(g or 0)))
-            if self.promote(stage_id,valid):promoted+=1
+        for (stage_id,) in rows:
+            if self.promote(stage_id,None,scientific_validator=scientific_validator,_recovery_validator=lease_validator):promoted+=1
             else:discarded+=1
         return {'promoted':promoted,'discarded':discarded}
 
@@ -100,14 +132,16 @@ class ResultStore:
     def integrity_check(self):
         row=self.con.execute('PRAGMA quick_check').fetchone()
         return bool(row and str(row[0]).lower()=='ok')
-    def latest_fenced(self,symbol,strategy_id,authority_validator):
-        rows=self.con.execute('''SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation
+    def latest_fenced(self,symbol,strategy_id,authority_validator,*,scientific_validator=None):
+        rows=self.con.execute('''SELECT run_id,symbol,strategy_id,strategy_version,created_at,metrics,job_id,lease_token,node_generation,scientific_identity
             FROM research_results WHERE symbol=? AND strategy_id=? ORDER BY created_at DESC''',
             (symbol,strategy_id)).fetchall()
         for row in rows:
             # Legacy/unfenced rows are never silently trusted by distributed consumers.
             if row[6] is None:continue
+            if row[9] is not None and (scientific_validator is None or scientific_validator(_publication(row)) is not True):continue
             if authority_validator(row[6],int(row[7] or 0),int(row[8] or 0)):
+                if row[9] is not None:return _publication(row)
                 return {'run_id':row[0],'symbol':row[1],'strategy_id':row[2],'strategy_version':row[3],
                         'created_at':row[4],'metrics':json.loads(row[5]),'job_id':row[6],
                         'lease_token':int(row[7] or 0),'node_generation':int(row[8] or 0)}
