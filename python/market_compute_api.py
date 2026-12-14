@@ -173,6 +173,9 @@ def _compute(item):
                 "ratios":{str(window):str(value) for window,value in result["ratios"].items()},
                 "observed_turnover":{str(window):str(value)
                                      for window,value in result["observed_turnover"].items()}}
+    # A newly advertised operation must never inherit the POC handler.
+    if operation != "volume_profile_poc":
+        raise ValueError("UNKNOWN_OPERATION")
     _record(args, {"profile", "close"})
     if not isinstance(args["profile"], list) or len(args["profile"]) > 2048:
         raise ValueError("INVALID_PROFILE")
