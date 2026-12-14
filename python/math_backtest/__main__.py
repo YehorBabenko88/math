@@ -30,7 +30,7 @@ def _input_metadata(st):
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _read_regular(path, limit):
+def _read_regular(path, limit, *, budget=None):
     """Bytes of a regular, non-symlink file no larger than ``limit``; ``None`` if absent."""
     try:
         st = os.lstat(path)
@@ -46,8 +46,13 @@ def _read_regular(path, limit):
                 or not os.path.samestat(st, opened)
                 or _input_metadata(st) != _input_metadata(opened)):
             raise OSError(f'input changed or is not a regular file within size limit: {path}')
+        # Debit the exact opened-file size before allocating or decoding bytes.
+        # Read no more than the admitted size; the existing final fstat detects
+        # observable mutation. No second remaining-byte ledger is needed.
+        if budget is not None:
+            budget.charge('serialization', read_bytes=opened.st_size)
         with os.fdopen(fd, 'rb', closefd=False) as handle:
-            data = handle.read(limit + 1)
+            data = handle.read(opened.st_size)
         finished = os.fstat(fd)
         if (_input_metadata(opened) != _input_metadata(finished)
                 or len(data) != finished.st_size):
@@ -97,8 +102,9 @@ def _write_result(path, data):
 
 def run_job(request_path, history_dir, result_path):
     """Implements ``run-job``; returns the process exit code."""
+    from math_resource_budget import BudgetExceeded
     from .contract import (ContractError, canonical_result_bytes, failed_result, parse_json_strict,
-                           run_backtest, sha256_hex, validate_request)
+                           run_backtest, sha256_hex, validate_request, new_job_budget)
     problem = _result_path_problem(result_path, request_path, history_dir)
     if problem:
         print(f'run-job: refused --result: {problem}', file=sys.stderr)
@@ -109,9 +115,10 @@ def run_job(request_path, history_dir, result_path):
         print(f'run-job: FAILED {code}', file=sys.stderr)
         return 2
 
+    budget = new_job_budget()
     try:
-        raw = _read_regular(request_path, MAX_REQUEST_BYTES)
-    except OSError:
+        raw = _read_regular(request_path, MAX_REQUEST_BYTES, budget=budget)
+    except (OSError, BudgetExceeded):
         raw = None
     if raw is None:
         return refuse(None, 'REQUEST_UNREADABLE', request_sha256=sha256_hex(b''))
@@ -127,8 +134,8 @@ def run_job(request_path, history_dir, result_path):
     for symbol in sorted(request['symbols']):
         path = os.path.join(history_dir, f'{symbol}.json')
         try:
-            data = _read_regular(path, MAX_HISTORY_BYTES)
-        except OSError:
+            data = _read_regular(path, MAX_HISTORY_BYTES, budget=budget)
+        except (OSError, BudgetExceeded):
             return refuse(request, 'HISTORY_UNREADABLE')
         if data is None:
             return refuse(request, 'HISTORY_MISSING')
@@ -136,7 +143,7 @@ def run_job(request_path, history_dir, result_path):
             histories[symbol] = parse_json_strict(data)
         except ContractError:
             return refuse(request, 'HISTORY_INVALID')
-    result = run_backtest(request, histories)
+    result = run_backtest(request, histories, _budget=budget)
     _write_result(result_path, canonical_result_bytes(result))
     if result['status'] != 'COMPLETED':
         print(f"run-job: FAILED {result['error']}", file=sys.stderr)
