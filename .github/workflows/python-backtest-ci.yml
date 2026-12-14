@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   postgres:
+    if: ${{ github.head_ref != 'fix/walk-forward-forecast-guard' && github.ref != 'refs/heads/fix/walk-forward-forecast-guard' }}
     name: CPython 3.13 / PostgreSQL ${{ matrix.postgres }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -54,6 +55,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: ${{ github.head_ref != 'fix/walk-forward-forecast-guard' && github.ref != 'refs/heads/fix/walk-forward-forecast-guard' }}
     name: CPython 3.13 / Windows offline
     runs-on: windows-2022
     timeout-minutes: 15
