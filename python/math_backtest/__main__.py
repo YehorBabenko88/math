@@ -26,8 +26,21 @@ MAX_REQUEST_BYTES = 1 << 20
 MAX_HISTORY_BYTES = 1 << 30
 
 
+# On Windows the path-based os.lstat can report a different st_ctime_ns than
+# os.fstat on the open handle for an unchanged file (observed by CODEX-F on
+# hosted Windows: 8 of 40 and 12 of 100 fresh files). ctime is therefore not
+# compared across the path/descriptor boundary there; identity (samestat),
+# size and mtime still are, and descriptor-to-descriptor checks before and
+# after the read keep ctime on every platform.
+_PATH_CTIME_COMPARABLE = os.name != 'nt'
+
+
 def _input_metadata(st):
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _path_metadata(st):
+    return _input_metadata(st) if _PATH_CTIME_COMPARABLE else (st.st_size, st.st_mtime_ns)
 
 
 def _read_regular(path, limit, *, budget=None):
@@ -44,7 +57,7 @@ def _read_regular(path, limit, *, budget=None):
         opened = os.fstat(fd)
         if (not stat.S_ISREG(opened.st_mode) or opened.st_size > limit
                 or not os.path.samestat(st, opened)
-                or _input_metadata(st) != _input_metadata(opened)):
+                or _path_metadata(st) != _path_metadata(opened)):
             raise OSError(f'input changed or is not a regular file within size limit: {path}')
         # Debit the exact opened-file size before allocating or decoding bytes.
         # Read no more than the admitted size; the existing final fstat detects
