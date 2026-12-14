@@ -50,6 +50,10 @@ def _digest(value):
 class ResearchManifest:
     canonical_bytes: bytes
 
+    def __post_init__(self):
+        if type(self.canonical_bytes) is not bytes:
+            raise ValueError('manifest requires immutable bytes')
+
     @property
     def sha256(self):
         return hashlib.sha256(self.canonical_bytes).hexdigest()
@@ -57,6 +61,27 @@ class ResearchManifest:
     def document(self):
         """Return a fresh mutable view; it cannot change the manifest."""
         return json.loads(self.canonical_bytes)
+
+
+    def bind_history_bytes(self, histories):
+        """Return the exact immutable, digest-matched history bytes in symbol order.
+
+        Internal seam only: the owning handler must first admit the complete
+        byte/row/hash work on the shared budget and supply exclusively owned,
+        schema-validated canonical JSON bytes (not reread mutable paths). This
+        checks identity, not source authenticity, coverage or execution authority.
+        The handler must consume these returned bytes, not the original mapping.
+        """
+        expected = self.document()['history_sha256']
+        if type(histories) is not dict or set(histories) != set(expected):
+            raise ValueError('research history symbol mismatch')
+        bound = tuple((symbol, histories[symbol]) for symbol in sorted(expected))
+        for symbol, data in bound:
+            if type(data) is not bytes:
+                raise ValueError('research history requires immutable bytes')
+            if hashlib.sha256(data).hexdigest() != expected[symbol]:
+                raise ValueError('research history digest mismatch')
+        return bound
 
 
 def freeze_research_manifest(request):
