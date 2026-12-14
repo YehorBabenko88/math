@@ -5,7 +5,7 @@ import pytest
 
 from math_backtest import contract
 from math_backtest.__main__ import main as cli_main
-from test_job_contract import history, request, write_job, run_cli
+from .test_job_contract import history, request, write_job, run_cli
 
 
 def small_job():
