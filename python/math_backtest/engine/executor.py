@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from math_backtest.strategies.base import strategy_fingerprint
 # One result type in Math: identical dataclass already ported from Strattester.
-from math_paper.research_execution import StrategyResult
+from math_paper.research_execution import (
+    StrategyResult, require_execution_permission, step_ms as _step_ms,
+)
 
 @dataclass(frozen=True)
 class StrategyContext:
@@ -19,18 +21,11 @@ class StrategyContext:
             self.symbol,getattr(dataset,'value',dataset),timeframe,
             start_ms=self.start_ms,end_ms=self.end_ms)
 
-def _step_ms(timeframe):
-    tf=str(timeframe).lower()
-    try:
-        if tf.endswith('m'): return int(tf[:-1])*60_000
-        if tf.endswith('h'): return int(tf[:-1])*3_600_000
-        if tf.endswith('d'): return int(tf[:-1])*86_400_000
-    except ValueError:
-        pass
-    return 60_000
-
 def _coverage_ready(store,symbol,dataset,timeframe,start_ms,end_ms):
-    step=_step_ms(timeframe)
+    try:
+        step=_step_ms(timeframe)
+    except ValueError:
+        return False
     cov=store.coverage(symbol,dataset,timeframe,step_ms=step,start_ms=start_ms,end_ms=end_ms)
     if cov.count==0 or cov.gaps:
         return False
@@ -51,7 +46,8 @@ def requirements_ready(definition,store,symbol,start_ms=None,end_ms=None):
                     return False
     return True
 
-def execute_strategy(definition,store,symbol,checkpoint=None,start_ms=None,end_ms=None):
+def execute_strategy(definition,store,symbol,checkpoint=None,start_ms=None,end_ms=None,*,research_permission=None):
+    require_execution_permission(definition, research_permission)
     if not requirements_ready(definition,store,symbol,start_ms=start_ms,end_ms=end_ms):
         raise RuntimeError('strategy requirements are not ready')
     impl=definition.implementation()

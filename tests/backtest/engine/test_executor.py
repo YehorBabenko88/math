@@ -1,7 +1,10 @@
+from dataclasses import replace
+
 import pytest
 from math_backtest.market_store import MemoryMarketStore,Candle
 from math_backtest.strategies.base import StrategyDefinition,DataRequirement
-from math_backtest.engine.executor import execute_strategy
+from math_backtest.engine.executor import execute_strategy, requirements_ready
+from math_paper.research_execution import ResearchExecutionPermit
 class Count:
     def run(self,candles,checkpoint=None): return sum(1 for _ in candles)
 def definition(): return StrategyDefinition('count','1',(DataRequirement('candles',('1m',)),),Count)
@@ -86,3 +89,31 @@ def test_requirements_reject_internal_gap_even_when_rows_exist():
     ])
     with pytest.raises(RuntimeError):
         execute_strategy(definition(),s,'BTCUSDT',start_ms=60_000,end_ms=180_000)
+
+
+def test_direct_executor_rejects_disabled_strategy_before_reading_history():
+    d=replace(definition(),enabled=False)
+    with pytest.raises(ValueError,match='disabled strategy'):
+        execute_strategy(d,None,'BTCUSDT')
+
+
+def test_direct_executor_accepts_only_identity_bound_research_permit():
+    s=MemoryMarketStore()
+    s.add_candles([Candle('BTCUSDT','1m',0,1,1,1,1,1)])
+    d=replace(definition(),enabled=False)
+    permit=ResearchExecutionPermit.for_strategy(d,reason='offline regression')
+    assert execute_strategy(d,s,'BTCUSDT',research_permission=permit).output==1
+    with pytest.raises(ValueError,match='disabled strategy'):
+        execute_strategy(replace(d,version='2'),s,'BTCUSDT',research_permission=permit)
+
+
+@pytest.mark.parametrize('timeframe',['bogus','01m','0m','-1m'])
+def test_required_timeframe_never_defaults_to_minute(timeframe):
+    s=MemoryMarketStore()
+    s.add_rows('BTCUSDT','mark_price',[{'open_time':0,'value':1}],timeframe=timeframe)
+    d=StrategyDefinition('invalid-window','1',(
+        DataRequirement('mark_price',(timeframe,)),
+    ),RichCount)
+    assert not requirements_ready(d,s,'BTCUSDT')
+    with pytest.raises(RuntimeError,match='requirements are not ready'):
+        execute_strategy(d,s,'BTCUSDT')
