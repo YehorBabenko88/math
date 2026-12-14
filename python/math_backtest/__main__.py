@@ -34,9 +34,17 @@ def _read_regular(path, limit):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
         raise OSError(f'not a regular file within size limit: {path}')
-    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    with os.fdopen(fd, 'rb') as handle:
-        data = handle.read(limit + 1)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_size > limit
+                or not os.path.samestat(st, opened)):
+            raise OSError(f'input changed or is not a regular file within size limit: {path}')
+        with os.fdopen(fd, 'rb', closefd=False) as handle:
+            data = handle.read(limit + 1)
+    finally:
+        os.close(fd)
     if len(data) > limit:
         raise OSError(f'file exceeds size limit: {path}')
     return data
