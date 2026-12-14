@@ -6,12 +6,46 @@ Rows are caller-supplied (not authenticated) tuples:
 (decision_ms, feature_known_ms, label_known_ms, x, y).
 """
 from math import fsum, isfinite
+from typing import NamedTuple
 
 MAX_ROWS = 1024
 MAX_CLOCK = (1 << 53) - 1
 COMPLEXITY_PENALTY = 0.0001
 # Closed grammar, canonical identifiers, complexity in increasing order.
 _FORMS = (("constant", 0), ("x", 1), ("abs(x)", 2), ("x^2", 2), ("x^3", 3))
+
+
+class DiscoveryWorkload(NamedTuple):
+    rows: int
+    train_rows: int
+    holdout_rows: int
+    candidate_forms: int
+    max_basis_evaluations: int
+    max_loss_terms: int
+    max_development_prediction_values: int
+
+
+def discovery_workload(row_count, *, train_size):
+    """Return immutable structural bounds before reading any observation.
+
+    This is not a second resource counter, a priced BudgetCounter quote,
+    or permission to run. The enclosing L/M/V owner must map these bounds
+    (including input admission and serialization) to the shared budget.
+    Counts describe this fixed grammar, not CPU instructions or RSS.
+    """
+    if type(row_count) is not int or not 6 <= row_count <= MAX_ROWS:
+        raise ValueError("DISCOVERY_ROW_LIMIT")
+    if type(train_size) is not int or not 4 <= train_size <= row_count - 2:
+        raise ValueError("DISCOVERY_SPLIT")
+    forms = len(_FORMS)
+    holdout = row_count - train_size
+    return DiscoveryWorkload(
+        rows=row_count, train_rows=train_size, holdout_rows=holdout,
+        candidate_forms=forms,
+        max_basis_evaluations=forms * train_size + holdout,
+        max_loss_terms=forms * train_size + 2 * holdout,
+        max_development_prediction_values=forms * train_size,
+    )
 
 
 def _clock(value):
@@ -56,10 +90,9 @@ def discover_patterns(rows, *, train_size, as_of_ms, input_unit, target_unit):
         input_unit != "dimensionless" or target_unit != "dimensionless"
     ):
         raise ValueError("DISCOVERY_UNITS")
-    if type(rows) is not tuple or not 6 <= len(rows) <= MAX_ROWS:
+    if type(rows) is not tuple:
         raise ValueError("DISCOVERY_ROW_LIMIT")
-    if type(train_size) is not int or not 4 <= train_size <= len(rows) - 2:
-        raise ValueError("DISCOVERY_SPLIT")
+    discovery_workload(len(rows), train_size=train_size)
     as_of_ms = _clock(as_of_ms)
     clean = []
     previous = -1
