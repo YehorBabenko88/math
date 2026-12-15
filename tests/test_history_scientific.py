@@ -37,6 +37,14 @@ def run(q, *, source=False, env=None):
         raise AssertionError("Node executable is required for joint Math tests")
     spec = importlib.util.find_spec("history_scientific_worker")
     checkout_worker = ROOT / 'python/history_scientific_worker.py'
+    if not source and sys.flags.isolated:
+        import importlib.metadata
+        dist = importlib.metadata.distribution('math-sdk')
+        expected = pathlib.Path(dist.locate_file('history_scientific_worker.py')).resolve()
+        if (spec is None or spec.origin is None or
+                pathlib.Path(spec.origin).resolve() != expected or
+                not any(str(entry) == 'history_scientific_worker.py' for entry in dist.files or ())):
+            raise AssertionError('installed joint worker origin/RECORD mismatch')
     if source or spec is None or pathlib.Path(spec.origin).resolve() == checkout_worker.resolve():
         command = [sys.executable, '-I', '-S', '-B', str(checkout_worker), node]
     else:
