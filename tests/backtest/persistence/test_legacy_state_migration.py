@@ -87,8 +87,34 @@ class Cursor:
                     continue
                 rows[k] = new; self.rowcount += 1
             return
-        if flat.startswith('SELECT setval('):
-            con.sequence = max(con.tables['math_backtest_learning_log'] or [0]) + 1; return
+        if flat.startswith("SELECT quote_ident(n.nspname)"):
+            name = args[0]
+            self.result = [(name+'_sequence_seq', 1, 1, 2**63-1, 1, False)]
+            return
+        if flat.startswith('SELECT last_value,is_called FROM '):
+            name = flat.split()[-1]
+            self.result = [con.sequences.get(name, (1, False))]
+            return
+        if flat.startswith('SELECT GREATEST('):
+            self.result = [(max([0, *con.tables['strattester_learning_log'], *con.tables['math_backtest_learning_log']]),)]
+            return
+        if flat.startswith('ALTER SEQUENCE '):
+            name, nxt = flat.split()[2], int(flat.split()[-1])
+            con.sequences[name] = (nxt, False); con.sequence = nxt
+            return
+        m = re.match(r'SELECT l\.(\w+) FROM (\w+) l LEFT JOIN (\w+) m ON m\.\w+=l\.\w+ WHERE m\.\w+ IS NULL ORDER BY', flat)
+        if m:
+            key, legacy, target = m.groups()
+            self.result = [(k,) for k in sorted(con.tables[legacy], key=str) if k not in con.tables.get(target,{})]
+            return
+        m = re.match(r'SELECT l\.(\w+),m\.\w+ FROM (\w+) l JOIN (\w+) m ON .* WHERE m\.\w+<>l\.\w+ ORDER BY', flat)
+        if m:
+            key, legacy, target = m.groups()
+            self.result = [(a,b) for a,l in con.tables[legacy].items()
+                           for b,r in con.tables.get(target,{}).items() if a!=b
+                           and any(all(l[u]==r[u] for u in uniq) for uniq in UNIQUE.get(target,()))]
+            self.result.sort()
+            return
         m = re.match(r'SELECT l\.(\w+) FROM (\w+) l JOIN (\w+) m ON m\.\w+=l\.\w+ WHERE (.*) ORDER BY', flat)
         if m:
             key, legacy, target = m.group(1), m.group(2), m.group(3)
@@ -106,7 +132,7 @@ CONST = {"''": '', '0': 0, "'[]'::jsonb": []}
 class Con:
     def __init__(self, tables=None, columns=None):
         self.tables = tables or {}; self.columns = columns or {}; self.sql = []
-        self.commits = 0; self.rollbacks = 0; self.sequence = None
+        self.commits = 0; self.rollbacks = 0; self.sequence = None; self.sequences = {}
 
     def cursor(self): return Cursor(self)
 
@@ -263,6 +289,9 @@ def test_unique_key_collision_in_log_is_not_overwritten():
     assert (receipt['copied'], receipt['already_present']) == (1, 1)
     assert con.tables['math_backtest_learning_log'][5]['payload'] == {'new': 1}
     assert 2 not in con.tables['math_backtest_learning_log']
+    assert receipt['missing_keys'] == [2]
+    assert receipt['alternate_key_collisions'] == [{'legacy_key': 2, 'target_key': 5}]
+    assert receipt['identity_complete'] is False
 
 
 DSN = os.environ.get('MATH_BACKTEST_TEST_POSTGRES_DSN')
@@ -402,3 +431,71 @@ def test_postgres_raw_copied_legacy_membership_is_repaired_on_rerun():
     finally:
         admin.execute(f'DROP SCHEMA {schema} CASCADE')
         admin.close()
+
+ 
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+@pytest.mark.parametrize("source_last,source_called,target_last,target_called,expected",
+                         [(1000, True, 800, True, 1001),
+                          (1000, True, 1500, True, 1501),
+                          (1000, False, 800, True, 1000)])
+def test_postgres_sequence_high_water_and_identity_replay(source_last,source_called,target_last,target_called,expected):
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_highwater_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_learning_log(sequence BIGSERIAL PRIMARY KEY,'
+                      'event_id TEXT NOT NULL UNIQUE,decision_id TEXT NOT NULL,horizon TEXT NOT NULL,'
+                      'payload JSONB NOT NULL,payload_hash TEXT NOT NULL,created_at DOUBLE PRECISION NOT NULL,'
+                      'UNIQUE(decision_id,horizon))')
+        admin.execute(f"INSERT INTO {schema}.strattester_learning_log VALUES "
+                      "(7,'e1','d1','1h','{}'::jsonb,'h',1),"
+                      "(8,'e2','d2','1h','{}'::jsonb,'h2',2)")
+        admin.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.strattester_learning_log','sequence'),%s,%s)", (source_last,source_called))
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            admin.execute(f"INSERT INTO {schema}.math_backtest_learning_log VALUES "
+                          "(9,'e2','d2','1h','{}'::jsonb,'other',3)")
+            admin.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.math_backtest_learning_log','sequence'),%s,%s)", (target_last,target_called))
+            first = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            # Read the actual sequence without consuming it (also usable against PRE).
+            last, called = admin.execute(f"SELECT last_value,is_called FROM {schema}.math_backtest_learning_log_sequence_seq").fetchone()
+            assert last + int(called) == expected
+            assert first['sequence_high_water']['next_value'] == expected
+            assert first['missing_keys'] == [8]
+            assert first['alternate_key_collisions'] == [{'legacy_key': 8, 'target_key': 9}]
+            assert first['identity_complete'] is False
+            second = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert second['copied'] == 0 and second['sequence_high_water']['next_value'] == expected
+            item, created = store.append_learning_log('new','new-decision','1h',{'x':1})
+            assert created and item['sequence'] == expected
+            assert [v['sequence'] for v in store.learning_log_after(expected-1)] == [expected]
+            store.con.rollback()
+            again, created = store.append_learning_log('new','new-decision','1h',{'x':1})
+            assert not created and again['sequence'] == expected
+            third = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert third['sequence_high_water']['next_value'] == expected+1
+            assert admin.execute(f"SELECT last_value,is_called FROM {schema}.strattester_learning_log_sequence_seq").fetchone() == (source_last, source_called)
+            assert admin.execute(f"SELECT sequence FROM {schema}.math_backtest_learning_log WHERE event_id='e2'").fetchone() == (9,)
+        finally:
+            store.close()
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
+
+ 
+def test_sequence_high_water_fake_source_and_target_floors():
+    for source, target, expected in [((1000, True),(800, True),1001),
+                                     ((1000, True),(1500, True),1501),
+                                     ((1000, False),(800, True),1000)]:
+        con = Con(legacy_tables(), FULL_COLUMNS)
+        con.sequences = {'strattester_learning_log_sequence_seq': source,
+                         'math_backtest_learning_log_sequence_seq': target}
+        receipt = by_table(migrate_legacy_state(con))['strattester_learning_log']
+        assert receipt['sequence_high_water']['next_value'] == expected
+        assert con.sequences['strattester_learning_log_sequence_seq'] == source
+        last, called = con.sequences['math_backtest_learning_log_sequence_seq']
+        assert last+int(called) == expected
+        assert by_table(migrate_legacy_state(con))['strattester_learning_log']['sequence_high_water']['next_value'] == expected
