@@ -53,8 +53,10 @@ Metrics (``COMPLETED``)::
                                                   "gross_pnl": dec, "fees": dec, "net_pnl": dec,
                                                   "return_on_capital": dec (if initial_capital)}}}}}
 
-Money values are decimal strings (exact ``repr`` of the engine's float sums,
-summed with ``math.fsum``). ``trades`` is the number of closed trades over all
+Money values are decimal strings: each total is summed exactly over the finite
+binary64 trade values and rounded once (the ``research.statistics`` rule), so it
+does not depend on trade order; non-finite inputs or an unrepresentable total
+are a non-finite metric. ``trades`` is the number of closed trades over all
 symbols and variants. ``output_sha256`` pins the full strategy output.
 """
 from __future__ import annotations
@@ -65,7 +67,10 @@ import math
 import re
 from decimal import Context, Decimal
 
+from fractions import Fraction
+
 from .engine.executor import execute_strategy, requirements_ready
+from .research.statistics import _finite_fraction
 from math_resource_budget import BudgetCounter, BudgetExceeded, BudgetLimits
 from .market_store import TIMEFRAME_MS, MAX_ROWS, _SECTIONS, MarketHistoryError, load_market_history
 from .strategies.registry import default_registry
@@ -250,16 +255,29 @@ def _decimal_str(value):
     return '0' if d == 0 else format(d.normalize(Context(prec=1000)), 'f')
 
 
+def _exact_total(values):
+    """Exact sum of finite binary64 values, rounded once (same rule as
+    ``research.statistics.evaluate_trades``): no order-dependent intermediate
+    overflow; an unrepresentable total is a non-finite metric."""
+    total = sum((_finite_fraction(v) if not isinstance(v, Fraction) else v for v in values), Fraction(0))
+    try:
+        return float(total)
+    except OverflowError as exc:
+        raise ValueError('non-finite metric') from exc
+
+
 def _variant_metrics(trades, capital):
-    nets = [float(t['net_pnl']) for t in trades]
-    net = math.fsum(nets)
+    try:
+        nets = [_finite_fraction(t['net_pnl']) for t in trades]
+    except ValueError as exc:
+        raise ValueError('non-finite metric') from exc
     out = {
         'trades': len(trades),
         'wins': sum(1 for x in nets if x > 0),
         'losses': sum(1 for x in nets if x < 0),
-        'gross_pnl': _decimal_str(math.fsum(float(t['gross_pnl']) for t in trades)),
-        'fees': _decimal_str(math.fsum(float(t['fees']) for t in trades)),
-        'net_pnl': _decimal_str(net),
+        'gross_pnl': _decimal_str(_exact_total(t['gross_pnl'] for t in trades)),
+        'fees': _decimal_str(_exact_total(t['fees'] for t in trades)),
+        'net_pnl': _decimal_str(_exact_total(nets)),
     }
     if capital is not None:
         ratio = Context(prec=28).divide(Decimal(out['net_pnl']), capital)
