@@ -117,7 +117,8 @@ def run_job(request_path, history_dir, result_path):
     """Implements ``run-job``; returns the process exit code."""
     from math_resource_budget import BudgetExceeded
     from .contract import (ContractError, canonical_result_bytes, failed_result, parse_json_strict,
-                           run_backtest, sha256_hex, validate_request, new_job_budget)
+                           sha256_hex, validate_request, new_job_budget,
+                           _admit_history_rows, _execute_admitted_backtest, _request_digest)
     problem = _result_path_problem(result_path, request_path, history_dir)
     if problem:
         print(f'run-job: refused --result: {problem}', file=sys.stderr)
@@ -140,7 +141,7 @@ def run_job(request_path, history_dir, result_path):
     except ContractError as exc:
         return refuse(None, exc.code, request_sha256=sha256_hex(raw))
     try:
-        validate_request(request)
+        definition = validate_request(request)
     except ContractError as exc:
         return refuse(request, exc.code)
     histories = {}
@@ -153,10 +154,16 @@ def run_job(request_path, history_dir, result_path):
         if data is None:
             return refuse(request, 'HISTORY_MISSING')
         try:
-            histories[symbol] = parse_json_strict(data)
-        except ContractError:
+            doc = parse_json_strict(data)
+            del data
+            # Admit rows on the SAME ledger used for raw file bytes. Stop
+            # immediately on exhaustion, before retaining another document
+            # or reading/decoding a later symbol. No store is expanded yet.
+            _admit_history_rows(doc, budget)
+        except (ContractError, BudgetExceeded):
             return refuse(request, 'HISTORY_INVALID')
-    result = run_backtest(request, histories, _budget=budget)
+        histories[symbol] = doc
+    result = _execute_admitted_backtest(request, histories, definition, _request_digest(request))
     _write_result(result_path, canonical_result_bytes(result))
     if result['status'] != 'COMPLETED':
         print(f"run-job: FAILED {result['error']}", file=sys.stderr)

@@ -306,6 +306,15 @@ def _symbol_metrics(result, capital):
     return metrics, trades
 
 
+def _admit_history_rows(doc, budget):
+    """Charge every history section on the caller's single job ledger."""
+    if isinstance(doc, dict):
+        for section in _SECTIONS:
+            rows = doc.get(section, [])
+            if isinstance(rows, list):
+                budget.charge('enumeration', ops=len(rows))
+
+
 def run_backtest(request, histories, *, registry=None, _budget=None):
     """Run one ``math.backtest.job.v1`` request over in-memory history documents.
 
@@ -317,23 +326,27 @@ def run_backtest(request, histories, *, registry=None, _budget=None):
         definition = validate_request(request, registry)
     except ContractError as exc:
         return failed_result(request, exc.code, request_sha256=request_sha256)
-    start_ms, end_ms = request['start_ms'], request['end_ms']
-    capital = Decimal(request['initial_capital']) if 'initial_capital' in request else None
-    # CLI supplies its existing byte ledger; direct in-memory callers get the
-    # same row ceiling. Count all sections, including rows outside the window,
-    # before hashing or expanding any store. Invalid shapes remain subject to
-    # the existing history validator. No row charge is duplicated.
+    # Direct in-memory callers have not admitted their rows yet. Count all
+    # sections, including rows outside the window, before expanding any store.
     budget = new_job_budget() if _budget is None else _budget
     try:
         for symbol in sorted(request['symbols']):
             doc = histories.get(symbol) if isinstance(histories, dict) else None
-            if isinstance(doc, dict):
-                for section in _SECTIONS:
-                    rows = doc.get(section, [])
-                    if isinstance(rows, list):
-                        budget.charge('enumeration', ops=len(rows))
+            _admit_history_rows(doc, budget)
     except BudgetExceeded:
         return failed_result(request, 'HISTORY_INVALID', request_sha256=request_sha256)
+    return _execute_admitted_backtest(request, histories, definition, request_sha256)
+
+
+def _execute_admitted_backtest(request, histories, definition, request_sha256):
+    """Internal execution phase: caller validated request and charged ALL rows.
+
+    The CLI admits each decoded document before reading the next one; the
+    public in-memory entry point above admits the whole batch. Neither path
+    charges rows twice. History validation and canonical hashes stay here.
+    """
+    start_ms, end_ms = request['start_ms'], request['end_ms']
+    capital = Decimal(request['initial_capital']) if 'initial_capital' in request else None
     history_sha256, stores = {}, {}
     for symbol in sorted(request['symbols']):
         doc = histories.get(symbol) if isinstance(histories, dict) else None

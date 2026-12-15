@@ -73,3 +73,49 @@ def test_normal_two_symbol_result_bytes(tmp_path):
     rc, result = run_cli(job)
     assert rc == 0
     assert result.read_bytes() == expected
+
+
+@pytest.mark.parametrize('row_limit,expected_histories', [(1, 1), (2, 2), (511, 256),
+                                                         (512, 256), (513, 256)])
+def test_cli_stops_reading_at_aggregate_row_refusal(tmp_path, monkeypatch, row_limit,
+                                                   expected_histories):
+    import importlib
+    cli = importlib.import_module('math_backtest.__main__')
+    req, docs = small_job()
+    job = write_job(tmp_path, req, docs)
+    monkeypatch.setattr(contract, 'MAX_JOB_ROWS', row_limit)
+    reads, decoded, expanded = [], [], []
+    read = cli._read_regular
+    parse = contract.parse_json_strict
+    load = contract.load_market_history
+
+    def observe_read(path, *args, **kwargs):
+        from pathlib import Path
+        reads.append(Path(path).name)
+        return read(path, *args, **kwargs)
+
+    def observe_parse(data):
+        decoded.append(len(data))
+        return parse(data)
+
+    def observe_load(doc, *args, **kwargs):
+        expanded.append(doc['symbol'])
+        return load(doc, *args, **kwargs)
+
+    monkeypatch.setattr(cli, '_read_regular', observe_read)
+    monkeypatch.setattr(contract, 'parse_json_strict', observe_parse)
+    monkeypatch.setattr(contract, 'load_market_history', observe_load)
+    rc, result = run_cli(job)
+    out = json.loads(result.read_bytes())
+    assert rc == 2  # small history does not cover the requested window
+    assert reads == ['request.json'] + [s + '.json' for s in sorted(docs)[:expected_histories]]
+    assert len(decoded) == 1 + expected_histories
+    if row_limit < 512:
+        assert out['error'] == 'HISTORY_INVALID'
+        assert out['history_sha256'] == {}
+        assert not expanded
+    else:
+        # Exact-boundary acceptance also proves that the execution phase did
+        # not debit the admitted rows a second time.
+        assert out['error'] == 'HISTORY_WINDOW_NOT_COVERED'
+        assert expanded == ['S000']
