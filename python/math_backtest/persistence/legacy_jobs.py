@@ -195,14 +195,69 @@ def _state_table_sql(legacy, target, key, columns, singleton):
     return copy, conflicts
 
 
+def _sequence_state(cur, table):
+    """Read an owned, ascending, unit-step, uncached sequence under writer quiescence."""
+    cur.execute("SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname),"
+                "s.seqincrement,s.seqmin,s.seqmax,s.seqcache,s.seqcycle "
+                "FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid "
+                "JOIN pg_namespace n ON n.oid=c.relnamespace "
+                "WHERE s.seqrelid=pg_get_serial_sequence(%s,'sequence')::regclass", (table,))
+    row = cur.fetchone()
+    if row is None:
+        raise ValueError('LEGACY_SEQUENCE_MISSING: ' + table)
+    name, step, low, high, cache, cycle = row
+    if step != 1 or cache != 1 or cycle:
+        raise ValueError('LEGACY_SEQUENCE_POLICY_UNSUPPORTED: ' + table)
+    # name is a schema-qualified identifier quoted by the PostgreSQL catalog.
+    cur.execute(f'SELECT last_value,is_called FROM {name}')
+    last, called = cur.fetchone()
+    nxt = int(last) + int(called)
+    if not int(low) <= nxt <= int(high):
+        raise ValueError('LEGACY_SEQUENCE_EXHAUSTED: ' + table)
+    return name, int(low), int(high), int(last), bool(called), nxt
+
+
+def _advance_learning_sequence(cur, legacy, target):
+    source = _sequence_state(cur, legacy)
+    receiver = _sequence_state(cur, target)
+    cur.execute(f'SELECT GREATEST(COALESCE((SELECT max(sequence) FROM {legacy}),0),'
+                f'COALESCE((SELECT max(sequence) FROM {target}),0))')
+    row_max = int(cur.fetchone()[0])
+    nxt = max(row_max + 1, source[5], receiver[5])
+    if not receiver[1] <= nxt <= receiver[2]:
+        raise ValueError('LEGACY_SEQUENCE_EXHAUSTED: ' + target)
+    # RESTART is transactional (unlike setval). Do not alter an already
+    # adequate sequence. Both writers and outstanding allocations must be
+    # quiesced externally; this function cannot establish an original cut.
+    if nxt != receiver[5]:
+        cur.execute(f'ALTER SEQUENCE {receiver[0]} RESTART WITH {nxt}')
+    return {'source_last_value': source[3], 'source_is_called': source[4],
+            'target_last_value_before': receiver[3], 'target_is_called_before': receiver[4],
+            'row_high_water': row_max, 'next_value': nxt}
+
+
+def _identity_disposition(cur, legacy, target, key):
+    cur.execute(f'SELECT l.{key} FROM {legacy} l LEFT JOIN {target} m '
+                f'ON m.{key}=l.{key} WHERE m.{key} IS NULL ORDER BY l.{key}')
+    missing = [row[0] for row in cur.fetchall()]
+    alternatives = []
+    if target in ('math_backtest_learning_events', 'math_backtest_learning_log'):
+        match = 'm.decision_id=l.decision_id AND m.horizon=l.horizon'
+        if target == 'math_backtest_learning_log':
+            match = f'm.event_id=l.event_id OR ({match})'
+        cur.execute(f'SELECT l.{key},m.{key} FROM {legacy} l JOIN {target} m '
+                    f'ON ({match}) WHERE m.{key}<>l.{key} ORDER BY l.{key},m.{key}')
+        alternatives = [{'legacy_key': a, 'target_key': b} for a,b in cur.fetchall()]
+    return missing, alternatives
+
+
 def migrate_legacy_state(con):
     """Copy legacy ``strattester_*`` state rows into ``math_backtest_*``; return a receipt.
 
     One transaction (REPEATABLE READ) for all tables; the legacy tables are
     only read (``to_regclass``, ``pg_attribute``, ``SELECT``). Idempotent:
     rows already present (same key or another unique key) are left untouched.
-    After copying ``learning_log`` the target's ``sequence`` is advanced past
-    the highest copied value so new appends cannot collide.
+    Operators must quiesce source and target writers and discard outstanding\n    sequence allocations before copying. The next log sequence preserves both\n    sequence high-waters and both row high-waters. Unresolved identity\n    dispositions remain explicit; a receipt is not a retirement authorization.
     """
     from math_backtest.persistence.postgres_state_store import SCHEMA_SQL
     try:
@@ -229,14 +284,17 @@ def migrate_legacy_state(con):
                 legacy_rows = int(cur.fetchone()[0])
                 cur.execute(copy_sql)
                 copied = int(cur.rowcount)
-                if target == 'math_backtest_learning_log':
-                    cur.execute("SELECT setval(pg_get_serial_sequence('math_backtest_learning_log','sequence'),"
-                                'COALESCE((SELECT max(sequence) FROM math_backtest_learning_log),0)+1,false)')
                 cur.execute(conflicts_sql)
                 conflicts = [row[0] for row in cur.fetchall()]
-                tables.append({'legacy_table': legacy, 'target_table': target, 'legacy_present': True,
-                               'legacy_rows': legacy_rows, 'copied': copied,
-                               'already_present': legacy_rows - copied, 'conflicting_keys': conflicts})
+                absent, alternatives = _identity_disposition(cur, legacy, target, key)
+                receipt = {'legacy_table': legacy, 'target_table': target, 'legacy_present': True,
+                           'legacy_rows': legacy_rows, 'copied': copied,
+                           'already_present': legacy_rows - copied, 'conflicting_keys': conflicts,
+                           'missing_keys': absent, 'alternate_key_collisions': alternatives,
+                           'identity_complete': not (conflicts or absent or alternatives)}
+                if target == 'math_backtest_learning_log':
+                    receipt['sequence_high_water'] = _advance_learning_sequence(cur, legacy, target)
+                tables.append(receipt)
         con.commit()
         return {'schema': STATE_RECEIPT_SCHEMA, 'tables': tables}
     except Exception:
