@@ -23,7 +23,7 @@ Datasets (names and row shapes unchanged from Grid):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from .coverage import Coverage, TimeRange
 
@@ -124,6 +124,20 @@ class MemoryMarketStore:
         for row in self._rows.get((symbol, dataset, timeframe), ()):
             if _in_range(row["open_time"], start_ms, end_ms):
                 yield dict(row)
+
+    def frozen_rows(self, symbol, dataset, timeframe, start_ms, end_ms):
+        """Export detached rows to Math's existing strict research snapshot builder.
+
+        No point-value-to-OHLC conversion, fabricated turnover or event-history
+        completeness. The snapshot builder independently checks quality and grid.
+        """
+        if dataset == "candles":
+            return [asdict(c) for c in self.iter_candles(
+                symbol, timeframe, start_ms=start_ms, end_ms=end_ms)]
+        if dataset == "public_trade_aggregates":
+            return list(self.iter_public_trade_aggregates(
+                symbol, timeframe, start_ms=start_ms, end_ms=end_ms))
+        raise ValueError("DATASET_ADAPTER_UNAVAILABLE")
 
     def coverage(self, symbol, dataset="candles", timeframe="1m", step_ms=MINUTE_MS,
                  start_ms=None, end_ms=None):

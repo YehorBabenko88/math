@@ -20,7 +20,7 @@ still admits them only against an owner-pinned receipt policy.
 """
 from dataclasses import asdict, dataclass, is_dataclass
 from hashlib import sha256
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import json
 import math
 import re
@@ -147,15 +147,30 @@ class FrozenCandle:
     close: float
     volume: float
     turnover: float | None = None
+    complete: bool = True
 
 
+@dataclass(frozen=True, slots=True, init=False)
 class FrozenDatasets:
     """Read interface over detached immutable input records, never a mutable source."""
     research_snapshot_active = True
 
+    symbol: str
+    entries: object
+
     def __init__(self, symbol, entries):
-        self.symbol = symbol
-        self.entries = entries
+        # The receipt payload remains independently editable by its caller.
+        # Encode rows and aggregates once; no mutable aliases enter the view.
+        sealed = {}
+        for key, entry in entries.items():
+            dataset, _ = key
+            rows = tuple(canonical(row) for row in entry['rows'])
+            objects = (tuple(entry['objects']) if dataset == 'candles'
+                       else tuple(canonical(row) for row in entry['objects']))
+            sealed[key] = MappingProxyType(dict(
+                rows=rows, objects=objects, times=tuple(entry['times'])))
+        object.__setattr__(self, 'symbol', symbol)
+        object.__setattr__(self, 'entries', MappingProxyType(sealed))
 
     def _entry(self, symbol, dataset, timeframe):
         if symbol != self.symbol:
@@ -170,8 +185,8 @@ class FrozenDatasets:
         entry = self.entries.get(('public_trade_aggregates', timeframe)) or self.entries.get(('public_trades', timeframe))
         if symbol != self.symbol or entry is None:
             raise ValueError('snapshot mismatch')
-        return iter(dict(x) for x in entry['objects']
-                    if (start_ms is None or _row_time(x) >= start_ms) and (end_ms is None or _row_time(x) <= end_ms))
+        return (json.loads(raw) for raw, t in zip(entry['objects'], entry['times'])
+                if (start_ms is None or t >= start_ms) and (end_ms is None or t <= end_ms))
 
     def coverage(self, symbol, dataset, timeframe='1m', **kwargs):
         times = [t for t in self._entry(symbol, dataset, timeframe)['times']
@@ -181,10 +196,14 @@ class FrozenDatasets:
 
     def validate_range(self, symbol, dataset, timeframe, start_ms, end_ms, step_ms):
         entry = self._entry(symbol, dataset, timeframe)
-        selected = [row for row in entry['rows'] if start_ms <= _row_time(row) <= end_ms]
-        times = [_row_time(row) for row in selected]
-        return (times == list(range(start_ms, end_ms + 1, step_ms))
-                and all(row_quality(dataset, row) for row in selected))
+        selected = [(t, raw) for t, raw in zip(entry['times'], entry['rows'])
+                    if start_ms <= t <= end_ms]
+        if step_ms <= 0 or end_ms < start_ms or (end_ms - start_ms) % step_ms:
+            return False
+        return (len(selected) == (end_ms - start_ms) // step_ms + 1
+                and all(t == start_ms + i * step_ms and
+                        _row_time(row := json.loads(raw)) == t and row_quality(dataset, row)
+                        for i, (t, raw) in enumerate(selected)))
 
 
 _SUPPORTED = frozenset(('candles', 'mark_price', 'index_price', 'premium_index', 'open_interest',
