@@ -141,8 +141,9 @@ LEGACY_STATE_TABLES = (
 )
 
 # A singleton target row is replaced only while it still holds the value the
-# store seeds it with (never advanced by a Math node); otherwise the Math row
-# wins and the legacy row is reported as a conflict.
+# store seeds it with (never advanced by a Math node) or is still the raw legacy
+# row left by an earlier copy; otherwise the Math row wins and the legacy row is
+# reported as a conflict.
 _SINGLETON_UNTOUCHED = {
     'math_backtest_brain_lease': "math_backtest_brain_lease.holder='' AND math_backtest_brain_lease.epoch=0",
     'math_backtest_membership': 'math_backtest_membership.generation=0',
@@ -173,7 +174,19 @@ def _state_table_sql(legacy, target, key, columns, singleton):
     copy = f'INSERT INTO {target}({cols}) SELECT {select} FROM {legacy} ORDER BY {key} '
     if singleton:
         updates = ','.join(f'{c}=excluded.{c}' for c in columns if c != key)
-        copy += f'ON CONFLICT({key}) DO UPDATE SET {updates} WHERE {_SINGLETON_UNTOUCHED[target]}'
+        where = _SINGLETON_UNTOUCHED[target]
+        reset_cols = [c for c in columns if c in reset]
+        if reset_cols:
+            # A target that still holds the raw legacy row (copied by an earlier
+            # migration version without the authority reset) is not Math state:
+            # repair it to the reset values. Equal-to-reset rows are left alone,
+            # so a rerun copies nothing.
+            raw = ' AND '.join(f'{target}.{c} IS NOT DISTINCT FROM '
+                               f'(SELECT l.{c} FROM {legacy} l WHERE l.{key}={target}.{key})'
+                               for c in columns if c != key)
+            changed = ' OR '.join(f'{target}.{c} IS DISTINCT FROM excluded.{c}' for c in reset_cols)
+            where = f'({where}) OR ({raw} AND ({changed}))'
+        copy += f'ON CONFLICT({key}) DO UPDATE SET {updates} WHERE {where}'
     else:
         copy += 'ON CONFLICT DO NOTHING'
     differs = ' OR '.join(f'm.{c} IS DISTINCT FROM {reset[c] if c in reset else "l." + c}' for c in columns)

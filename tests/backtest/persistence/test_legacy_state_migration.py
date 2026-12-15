@@ -75,6 +75,11 @@ class Cursor:
                         cur = rows[k]
                         untouched = (cur['holder'] == '' and cur['epoch'] == 0) if 'brain_lease' in target \
                             else cur['generation'] == 0
+                        raw = con.tables[legacy][k]
+                        if 'IS NOT DISTINCT FROM (SELECT' in tail and consts \
+                                and all(cur[c] == raw[c] for c in cols if c != key) \
+                                and any(cur[c] != consts[c] for c in consts):
+                            untouched = True  # earlier raw legacy copy: repair to the reset values
                         if untouched:
                             rows[k] = {**cur, **{c: src[c] for c in cols}}; self.rowcount += 1
                     continue
@@ -201,6 +206,30 @@ def test_singleton_default_row_is_replaced_but_advanced_row_is_not():
                                                               'expires_at': 0}
     assert receipt['strattester_brain_lease']['conflicting_keys'] == []
     assert by_table(migrate_legacy_state(con))['strattester_brain_lease']['conflicting_keys'] == []
+
+
+def test_raw_copied_legacy_singletons_are_repaired_but_math_rows_are_not():
+    # An earlier migration version copied the legacy singletons verbatim.
+    tables = {k: v for k, v in legacy_tables().items()
+              if k in ('strattester_brain_lease', 'strattester_membership')}
+    tables['strattester_membership'] = {True: {'singleton': True, 'generation': 4, 'members': ['n1', 'n2']}}
+    con = Con(tables, FULL_COLUMNS)
+    con.tables['math_backtest_brain_lease'] = {True: dict(tables['strattester_brain_lease'][True])}
+    con.tables['math_backtest_membership'] = {True: dict(tables['strattester_membership'][True])}
+    receipt = by_table(migrate_legacy_state(con))
+    assert con.tables['math_backtest_membership'][True] == {'singleton': True, 'generation': 4, 'members': []}
+    lease = con.tables['math_backtest_brain_lease'][True]
+    assert (lease['holder'], lease['expires_at']) == ('', 0)
+    assert receipt['strattester_membership']['copied'] == 1
+    assert receipt['strattester_membership']['conflicting_keys'] == []
+    assert receipt['strattester_brain_lease']['conflicting_keys'] == []
+    again = by_table(migrate_legacy_state(con))
+    assert again['strattester_membership']['copied'] == 0 and again['strattester_brain_lease']['copied'] == 0
+    # A roster a Math node installed is never replaced.
+    con.tables['math_backtest_membership'][True] = {'singleton': True, 'generation': 5, 'members': ['m1']}
+    third = by_table(migrate_legacy_state(con))
+    assert con.tables['math_backtest_membership'][True]['members'] == ['m1']
+    assert third['strattester_membership']['conflicting_keys'] == [True]
 
 
 def test_older_legacy_schema_copies_only_existing_columns():
@@ -330,6 +359,44 @@ def test_postgres_legacy_membership_cannot_grant_leadership():
             assert store.acquire_brain_lease('m1', membership_generation=5)['holder'] == 'm1'
             assert by_table(store.migrate_legacy_state())['strattester_membership']['copied'] == 0
             assert store.membership()['members'] == ('m1',)
+        finally:
+            store.close()
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+def test_postgres_raw_copied_legacy_membership_is_repaired_on_rerun():
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_rawcopy_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_membership(singleton BOOLEAN PRIMARY KEY,'
+                      'generation BIGINT NOT NULL,members JSONB NOT NULL)')
+        admin.execute(f"""INSERT INTO {schema}.strattester_membership VALUES (TRUE,4,'["n1","n2"]'::jsonb)""")
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            # Simulate the earlier raw copy (generation 4, legacy roster) in the target.
+            store.migrate_legacy_state()
+            with store.con.cursor() as cur:
+                cur.execute("""UPDATE math_backtest_membership SET members='["n1","n2"]'::jsonb""")
+            store.con.commit()
+            assert store.membership() == {'generation': 4, 'members': ('n1', 'n2')}
+            store.con.rollback()
+            receipt = by_table(store.migrate_legacy_state())['strattester_membership']
+            assert receipt['copied'] == 1 and receipt['conflicting_keys'] == []
+            assert store.membership() == {'generation': 4, 'members': ()}
+            assert store.acquire_brain_lease('n1', membership_generation=4) is None
+            store.con.rollback()
+            assert by_table(store.migrate_legacy_state())['strattester_membership']['copied'] == 0
+            assert store.replace_membership(['m1'], expected_generation=4) == {'generation': 5, 'members': ('m1',)}
+            store.con.rollback()
+            rerun = by_table(store.migrate_legacy_state())['strattester_membership']
+            assert rerun['copied'] == 0 and store.membership()['members'] == ('m1',)
         finally:
             store.close()
     finally:

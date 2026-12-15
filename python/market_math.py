@@ -806,7 +806,8 @@ def paper_size_multiplier(base,factor,step,cap):
     """Pure min(cap,base*factor**step); no sizing mode or loss-streak state."""
     base,factor,cap=map(_paper_binary64,(base,factor,cap))
     if type(step) is not int or not 0<=step<=1000000:raise ValueError('INVALID_PAPER_EXPONENT')
-    try:return _paper_binary64(min(cap,base*factor**step))
+    # Do not let a finite cap hide a nonfinite intermediate product.
+    try:return min(cap,_paper_binary64(base*factor**step))
     except OverflowError as exc:raise ValueError('PAPER_EXPONENT_OVERFLOW') from exc
 
 def paper_net_pnl(pnl,fees,slippage):

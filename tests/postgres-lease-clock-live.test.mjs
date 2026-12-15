@@ -109,6 +109,10 @@ for(const lock of ['advisory','row','protocol-row','protocol-row-interposed'])te
    if(lock==='advisory')await blocker.query('SELECT pg_advisory_xact_lock(732814,3)');
    else if(lock.startsWith('protocol-row'))await blocker.query('SELECT singleton FROM mu_ingestion_protocol FOR UPDATE');
    else await blocker.query('SELECT job_id FROM mu_ingestion_jobs WHERE job_id=ANY($1::bigint[]) FOR UPDATE',[leases.map(x=>x.job_id)]);
+   // Probe SKIP LOCKED before the pending operations acquire shared advisory
+   // locks. A different schema's queued exclusive lock can otherwise stall
+   // this claim behind those holders while they wait for our row lock.
+   if(lock==='row')assert.equal(await store.claim({workerId:'other',jobId:leases[0].job_id}),null,'claim skips row locked by another transaction');
    const start=(method,i)=>createFencedIngestionJobStore({connect:async()=>({query:clients[i].query.bind(clients[i]),release(){}})})[method]({jobId:leases[i].job_id,workerId:'clock',claimToken:leases[i].claim_token,checkpoint:{stage:'blocked'},result:{blocked:true},error:'blocked'}).then(value=>({value}),error=>({code:error.code}));
    if(interloper){
     pending=methods.slice(0,2).map(start);
@@ -119,7 +123,6 @@ for(const lock of ['advisory','row','protocol-row','protocol-row-interposed'])te
     pending.push(...methods.slice(2).map((method,i)=>start(method,i+2)));
    }else pending=methods.map(start);
    if(lock==='advisory')pending.push(createFencedIngestionJobStore({connect:async()=>({query:clients[4].query.bind(clients[4]),release(){}})}).claim({workerId:'clock',leaseSeconds:10,jobId:Number(queued.job_id)}).then(value=>({value})));
-   else if(lock==='row')assert.equal(await store.claim({workerId:'other',jobId:leases[0].job_id}),null,'claim skips row locked by another transaction');
    assert.equal(pendingPids.length,methods.length+(lock==='advisory'?1:0),'every pending operation has a dedicated backend PID');
    // A queued exclusive advisory request can become an intermediate blocker.
    // Prove actual server edges reach our fixture instead of requiring one hop.
