@@ -91,6 +91,15 @@ class OperationRouteFenceTests(unittest.TestCase):
             api.compute_batch(dto)
 
 
+    def test_research_schema_refused_by_real_process(self):
+        import sys
+        if sys.flags.isolated:
+            require_installed_boundary()
+        else:
+            # Local source runs still exercise the real process, not a mock.
+            _research_schema_refusal(isolated=False)
+
+
 def require_installed_boundary():
     """Opt-in verification in a non-editable installed Math SDK environment.
 
@@ -102,9 +111,7 @@ def require_installed_boundary():
     import importlib.metadata
     import json
     from pathlib import Path
-    import subprocess
     import sys
-    import tempfile
 
     if not sys.flags.isolated:
         raise RuntimeError("installed verification requires python -I")
@@ -121,7 +128,23 @@ def require_installed_boundary():
             raise RuntimeError("module did not originate from installed distribution")
         print(relative, hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
 
-    # Research draft must still be refused by the real installed process ABI.
+    _research_schema_refusal(isolated=True)
+
+
+def _research_schema_refusal(*, isolated):
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tempfile
+    import math_backtest
+
+    # The draft must be refused by the real process ABI before history I/O.
+    env = dict(os.environ)
+    if not isolated:
+        env["PYTHONPATH"] = str(Path(math_backtest.__file__).resolve().parent.parent)
+    flags = ["-I"] if isolated else ["-B"]
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         history = root / "history"
@@ -130,9 +153,9 @@ def require_installed_boundary():
         req.write_text(json.dumps({"schema": "math.research.v1", "job_id": "m-r77"}),
                        encoding="utf-8")
         process = subprocess.run(
-            [sys.executable, "-I", "-m", "math_backtest", "run-job",
+            [sys.executable, *flags, "-m", "math_backtest", "run-job",
              "--request", str(req), "--history-dir", str(history), "--result", str(out)],
-            cwd=root, capture_output=True, text=True, timeout=30)
+            cwd=root, env=env, capture_output=True, text=True, timeout=30)
         if process.returncode != 2:
             raise RuntimeError(f"expected exit 2, got {process.returncode}: {process.stderr}")
         result = json.loads(out.read_text(encoding="utf-8"))
@@ -141,7 +164,7 @@ def require_installed_boundary():
                     "execution_authority": False, "trading_authorized": False}
         if any(result.get(key) != value for key, value in expected.items()):
             raise RuntimeError(f"unexpected refusal: {result!r}")
-        print("installed run-job research schema refusal: PASS")
+        print("run-job research schema refusal: PASS", "installed" if isolated else "source mode")
 
 
 if __name__ == "__main__":
