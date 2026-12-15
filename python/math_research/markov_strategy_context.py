@@ -1,3 +1,5 @@
+from math_backtest.research.statistics import _finite_fraction
+
 def markov_context(model,row):
     state=row.get("market_state") or row.get("regime")
     p,meta=model.probabilities(row.get("symbol"),row.get("setup_type"),state)
@@ -17,9 +19,10 @@ def transition_edge(trades):
     buckets={}
     for t in trades:
         key=(t.get("state_from"),t.get("state_to"),t.get("setup_type"))
-        x=buckets.setdefault(key,{"trades":0,"net_pnl":0.0,"wins":0})
-        pnl=float(t.get("pnl",0))-float(t.get("fees",0))-float(t.get("slippage",0))
+        x=buckets.setdefault(key,{"trades":0,"net_pnl":0,"wins":0})
+        pnl=(_finite_fraction(t.get("pnl",0))-_finite_fraction(t.get("fees",0))
+             -_finite_fraction(t.get("slippage",0)))
         x["trades"]+=1;x["net_pnl"]+=pnl;x["wins"]+=int(pnl>0)
     return [{"state_from":k[0],"state_to":k[1],"setup_type":k[2],"trades":v["trades"],
-             "net_pnl":v["net_pnl"],"expectancy":v["net_pnl"]/v["trades"],
+             "net_pnl":float(v["net_pnl"]),"expectancy":float(v["net_pnl"]/v["trades"]),
              "hit_rate":v["wins"]/v["trades"]} for k,v in sorted(buckets.items(),key=lambda z:str(z[0]))]
