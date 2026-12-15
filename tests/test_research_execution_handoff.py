@@ -238,6 +238,31 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frozen.iter_candles('ETHUSDT', '1m')
 
+    def test_freeze_wrong_cardinality_refuses_before_copy_or_iteration(self):
+        class Unwalkable(list):
+            def __iter__(self):
+                raise AssertionError('wrong-sized sequence must not be walked')
+
+        class SizedHistory:
+            def __init__(self, count):
+                self.rows = Unwalkable([None] * count)
+
+            def frozen_rows(self, *args):
+                return self.rows
+
+        for count in (0, 2):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, 'GAP'):
+                freeze_inputs(DEFINITION, SizedHistory(count), 'BTCUSDT', 0, 0)
+        frozen, _ = freeze_inputs(DEFINITION, History([candle(0)]), 'BTCUSDT', 0, 0)
+        self.assertTrue(frozen.validate_range('BTCUSDT', 'candles', '1m', 0, 0, 60000))
+
+    def test_freeze_invalid_bounds_refuse_before_adapter_read(self):
+        for start, end in ((False, 0), (60000, 0), (-60000, 0), (0, 2**53)):
+            history = History([candle(0)])
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, 'BOUNDS_INVALID'):
+                freeze_inputs(DEFINITION, history, 'BTCUSDT', start, end)
+            self.assertEqual(history.calls, 0)
+
     def test_receipt_mutation_cannot_change_sealed_snapshot(self):
         frozen, payload = freeze_inputs(DEFINITION, History([candle(0), candle(60000)]),
                                         'BTCUSDT', 0, 60000)
