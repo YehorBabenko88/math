@@ -32,6 +32,10 @@ class StrategyResult:
     output: object
 
 
+def _valid_research_reason(reason):
+    return type(reason) is str and bool(reason.strip()) and len(reason) <= 256
+
+
 @dataclass(frozen=True)
 class ResearchExecutionPermit:
     """Explicit research permission bound to one exact strategy identity."""
@@ -42,7 +46,7 @@ class ResearchExecutionPermit:
 
     @classmethod
     def for_strategy(cls, definition, *, reason):
-        if type(reason) is not str or not reason.strip() or len(reason) > 256:
+        if not _valid_research_reason(reason):
             raise ValueError('explicit research reason required')
         return cls(definition.id, definition.version, strategy_fingerprint(definition), reason)
 
@@ -53,7 +57,8 @@ def require_execution_permission(definition, research_permission=None):
         raise TypeError('strategy definition required')
     if definition.enabled is not True:
         permit = research_permission
-        if (type(permit) is not ResearchExecutionPermit or not permit.reason.strip() or
+        if (type(permit) is not ResearchExecutionPermit or not _valid_research_reason(permit.reason) or
+                any(type(value) is not str for value in (permit.strategy_id, permit.version, permit.fingerprint)) or
                 (permit.strategy_id, permit.version, permit.fingerprint) !=
                 (definition.id, definition.version, strategy_fingerprint(definition))):
             raise ValueError('disabled strategy: explicit research context permission required')

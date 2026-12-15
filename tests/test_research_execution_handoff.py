@@ -127,6 +127,27 @@ class ExecutionPermitTests(unittest.TestCase):
             require_execution_permission(d, forged)
         require_execution_permission(StrategyDefinition('count', '1', REQ, Count), None)
 
+    def test_direct_permit_rejects_malformed_reason_and_stale_identity(self):
+        d = StrategyDefinition('count', '1', REQ, Count, enabled=False)
+        valid = ResearchExecutionPermit.for_strategy(d, reason='x' * 256)
+        frozen = self.frozen([candle(0)])
+        before = Count.calls
+        cases = [
+            ResearchExecutionPermit(valid.strategy_id, valid.version, valid.fingerprint, reason)
+            for reason in ('x' * 257, None, b'offline', 17)
+        ]
+        cases.extend((
+            ResearchExecutionPermit(valid.strategy_id, 'stale', valid.fingerprint, valid.reason),
+            ResearchExecutionPermit(valid.strategy_id, valid.version, '0' * 64, valid.reason),
+        ))
+        for permit in cases:
+            with self.subTest(permit=permit), self.assertRaisesRegex(ValueError, 'disabled'):
+                execute_frozen_strategy(d, frozen, 'BTCUSDT', start_ms=0, end_ms=0,
+                                        research_permission=permit, closed_before_ms=10**9)
+        self.assertEqual(Count.calls, before)
+        self.assertEqual(execute_frozen_strategy(d, frozen, 'BTCUSDT', start_ms=0, end_ms=0,
+                         research_permission=valid, closed_before_ms=10**9).output, 1)
+
     def test_strict_timeframe_and_closed_window(self):
         self.assertEqual(step_ms('15m'), 900_000)
         for bad in ('0m', '1w', 'm', '1.5h', '123456m'):
