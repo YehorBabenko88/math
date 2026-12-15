@@ -119,16 +119,82 @@ def require_installed_boundary():
     direct_url = distribution.read_text("direct_url.json")
     if direct_url and json.loads(direct_url).get("dir_info", {}).get("editable"):
         raise RuntimeError("editable installs are not accepted")
-    import math_backtest
-    for module, relative in ((api, "market_compute_api.py"),
-                             (math_backtest, "math_backtest/__init__.py")):
-        if not any(str(entry) == relative for entry in distribution.files or ()):
+    import importlib
+    import sysconfig
+    import tomllib
+    checkout = Path(__file__).resolve().parents[1]
+    source_root = checkout / "python"
+    if any(Path(item).resolve() == source_root.resolve() for item in sys.path):
+        raise RuntimeError("checkout python directory shadows installed SDK")
+    entries = {}
+    for entry in distribution.files or ():
+        installed = Path(distribution.locate_file(entry)).resolve()
+        if installed in entries:
+            raise RuntimeError("duplicate installed RECORD path")
+        entries[installed] = entry
+
+    def verify(path, source):
+        path = Path(path).resolve()
+        if path not in entries:
             raise RuntimeError("module absent from installed distribution RECORD")
-        if Path(module.__file__).resolve() != Path(distribution.locate_file(relative)).resolve():
+        raw = path.read_bytes()
+        _verify_record_bytes(entries[path], raw)
+        if path == source.resolve() or raw != source.read_bytes():
+            raise RuntimeError("installed file shadows or differs from candidate source")
+        print(source.relative_to(checkout), hashlib.sha256(raw).hexdigest())
+        return entries[path], raw
+
+    modules = {
+        "market_compute_api": "market_compute_api.py",
+        "math_backtest": "math_backtest/__init__.py",
+        "history_contract": "history_contract.py",
+        "history_worker": "history_worker.py",
+        "history_timed_worker": "history_timed_worker.py",
+        "history_scientific_worker": "history_scientific_worker.py",
+    }
+    for name, relative in modules.items():
+        module = importlib.import_module(name)
+        expected = Path(distribution.locate_file(relative)).resolve()
+        if Path(module.__file__).resolve() != expected:
             raise RuntimeError("module did not originate from installed distribution")
-        print(relative, hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
+        record, raw = verify(expected, source_root / relative)
+        # Actual installed RECORD, same-length corrupted bytes: negative control.
+        if raw:
+            changed = raw[:-1] + bytes([raw[-1] ^ 1])
+            try:
+                _verify_record_bytes(record, changed)
+            except RuntimeError as exc:
+                if str(exc) != "installed RECORD hash mismatch":
+                    raise
+            else:
+                raise RuntimeError("mutated bytes accepted by installed RECORD guard")
+
+    # Read the canonical data-files declaration, not a second JS bundle list.
+    manifest = tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))
+    data_files = manifest["tool"]["setuptools"]["data-files"]
+    data_root = Path(sysconfig.get_path("data"))
+    for destination, sources in data_files.items():
+        if not destination.startswith("share/math-sdk/"):
+            continue
+        for relative in sources:
+            source = checkout / relative
+            verify(data_root / destination / source.name, source)
+    worker = importlib.import_module("history_scientific_worker")
+    expected_runner = data_root / "share/math-sdk/scripts/history/scientific-stdio.mjs"
+    if worker._runner().resolve() != expected_runner.resolve():
+        raise RuntimeError("installed scientific worker selected a foreign bundle")
 
     _research_schema_refusal(isolated=True)
+
+
+def _verify_record_bytes(entry, raw):
+    import base64
+    import hashlib
+    if entry.hash is None or entry.hash.mode != "sha256" or entry.size != len(raw):
+        raise RuntimeError("installed RECORD hash or size unavailable")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+    if digest != entry.hash.value:
+        raise RuntimeError("installed RECORD hash mismatch")
 
 
 def _research_schema_refusal(*, isolated):
