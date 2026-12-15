@@ -1,10 +1,10 @@
 from collections import defaultdict
-from .markov_regime import MarkovRegimeModel
+from .markov_regime import MarkovRegimeModel,_validate_alpha
 
 class ConditionalMarkov:
     """Hierarchical causal Markov: symbol+setup -> symbol -> setup -> global."""
     def __init__(self,min_transitions=30,alpha=1.0):
-        self.min_transitions=int(min_transitions);self.alpha=float(alpha)
+        self.min_transitions=int(min_transitions);self.alpha=_validate_alpha(alpha)
         self.models={};self.sizes={}
     def fit(self,rows,state_key="market_state"):
         buckets=defaultdict(list)
