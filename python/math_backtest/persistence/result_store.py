@@ -85,7 +85,16 @@ class ResultStore:
             if row[9] is not None and scientific_validator is None:
                 raise ValueError('scientific publication validator required')
             valid=lease_validator() if _recovery_validator is None else _recovery_validator(row[6],int(row[7] or 0),int(row[8] or 0))
-            if not valid or (row[9] is not None and scientific_validator(_publication(row)) is not True):
+            if row[9] is not None:
+                # A malformed/unavailable authority response is not a denial or a grant.
+                # Raise inside the transaction so the stage survives for reconciliation.
+                if type(valid) is not bool:
+                    raise ValueError('lease validator must return an explicit bool')
+                if valid:
+                    valid=scientific_validator(_publication(row))
+                    if type(valid) is not bool:
+                        raise ValueError('scientific validator must return an explicit bool')
+            if not valid:
                 self.con.execute('DELETE FROM staged_research_results WHERE stage_id=?',(stage_id,))
                 return False
             existing=self.con.execute('''SELECT job_id,lease_token,node_generation,metrics,scientific_identity,created_at FROM research_results
