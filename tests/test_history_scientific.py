@@ -1,5 +1,6 @@
 """Real stdio integration: installed bundle when present, explicit source otherwise."""
 import copy
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -38,7 +39,6 @@ def run(q, *, source=False, env=None):
     spec = importlib.util.find_spec("history_scientific_worker")
     checkout_worker = ROOT / 'python/history_scientific_worker.py'
     if not source and sys.flags.isolated:
-        import importlib.metadata
         dist = importlib.metadata.distribution('math-sdk')
         expected = pathlib.Path(dist.locate_file('history_scientific_worker.py')).resolve()
         if (spec is None or spec.origin is None or
