@@ -30,6 +30,7 @@ py-modules = [
   "history_metric_core",
   "history_nonlinear",
   "history_pearson",
+  "history_scientific_worker",
   "history_spherical",
   "history_statistics",
   "history_stochastic",
@@ -54,3 +55,21 @@ py-modules = [
   "research_ml_market_features",
   "structural_diagnostics",
 ]
+
+# Install one exact JS import closure from the canonical Math source tree.
+# No runtime peer checkout, npm dependency, or second implementation.
+[tool.setuptools.data-files]
+"share/math-sdk/scripts/history" = ["scripts/history/scientific-stdio.mjs"]
+"share/math-sdk/src" = [
+  "src/scientific-engine.mjs",
+  "src/scientific-data.mjs",
+  "src/scientific-operations.mjs",
+  "src/scientific-unit-api.mjs",
+  "src/scientific-units.mjs",
+  "src/experiment-graph.mjs",
+  "src/expression.mjs",
+  "src/math.mjs",
+  "src/si-dimensions.mjs",
+  "src/knowledge.mjs",
+]
+"share/math-sdk/src/book-ingestion" = ["src/book-ingestion/knowledge-boundary.mjs"]
