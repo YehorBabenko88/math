@@ -1,9 +1,10 @@
 from collections import defaultdict,Counter
+from .markov_regime import _validate_alpha,_smoothed_probabilities
 
 class EventConditionedMarkov:
     """P(state_to | symbol, setup, state_from) learned from causal event outcomes at a fixed horizon."""
     def __init__(self,min_transitions=30,alpha=1.0):
-        self.min_transitions=int(min_transitions);self.alpha=float(alpha)
+        self.min_transitions=int(min_transitions);self.alpha=_validate_alpha(alpha)
         self.counts=defaultdict(Counter);self.totals=Counter();self.states=set()
     def fit(self,rows):
         for r in rows:
@@ -22,5 +23,5 @@ class EventConditionedMarkov:
     def probabilities(self,symbol,setup,state):
         key=self._key(symbol,setup,state);states=sorted(self.states)
         if not states or self.totals.get(key,0)==0:return {},{"scope":key,"transitions":0}
-        row=self.counts[key];den=sum(row.values())+self.alpha*len(states)
-        return {s:(row.get(s,0)+self.alpha)/den for s in states},{"scope":key,"transitions":self.totals[key]}
+        row=self.counts[key]
+        return _smoothed_probabilities(row,states,self.alpha),{"scope":key,"transitions":self.totals[key]}
