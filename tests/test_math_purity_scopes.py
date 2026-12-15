@@ -39,6 +39,7 @@ IO_MODULES = {
     'math_backtest/runtime/system_resources.py': 'samples host resources (psutil, disk usage)',
     'math_backtest/runtime/worker.py': 'worker loop: threads, SQLite error handling, state store',
     'math_research/meta_profiles_ingest.py': 'ingests Meta profile exports from SQLite (sqlite3)',
+    'history_scientific_worker.py': 'runs the installed Math scientific Node bundle (subprocess, pinned node, timeout)',
 }
 
 # Pure-scope modules that touch local files only (no BANNED import allowed).
@@ -120,7 +121,8 @@ class PurityScopeTest(unittest.TestCase):
         for rel in IO_MODULES:
             self.assertTrue(rel.startswith(('math_backtest/persistence/', 'math_backtest/runtime/'))
                             or rel in ('math_backtest/__main__.py', 'math_backtest/service.py',
-                                       'math_research/meta_profiles_ingest.py'), rel)
+                                       'math_research/meta_profiles_ingest.py',
+                                       'history_scientific_worker.py'), rel)
 
     def test_scanner_detects_every_import_form(self):
         cases = {
