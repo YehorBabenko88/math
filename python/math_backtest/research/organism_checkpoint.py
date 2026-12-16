@@ -7,7 +7,7 @@ from .homeostasis import ChannelLifecycle
 from .decision_memory import DecisionTrace,ObservedOutcome,CounterfactualEstimate
 from .structural_memory import StructuralObservation
 
-SCHEMA_VERSION=4
+SCHEMA_VERSION=5
 
 def _canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True)
 
@@ -30,6 +30,7 @@ def export_state(org):
         "transitions":[[a,b,n] for (a,b),n in sorted(org.structural_memory._transitions.items())],
         "last":org.structural_memory._last,"last_sequence":org.structural_memory._last_sequence,
         "outcome_ids":sorted(org.structural_memory._outcome_ids)},
+      "structural_graph_policy":_graph_policy(org.structural_state_graph),
       "structural_graph":{
         "visits":dict(sorted(org.structural_state_graph._visits.items())),
         "utility":{k:list(v) for k,v in sorted(org.structural_state_graph._utility.items())},
@@ -47,7 +48,7 @@ def export_state(org):
 
 def save_checkpoint(org,path:Path):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    payload=export_state(org);raw=_canonical(payload)
+    payload=export_state(org);_validate_graph(payload["structural_graph"]);_validate_policy(payload["structural_graph_policy"]);raw=_canonical(payload)
     envelope={"payload":payload,"sha256":hashlib.sha256(raw.encode()).hexdigest()}
     tmp=path.with_suffix(path.suffix+".tmp")
     raw_envelope=_canonical(envelope)
@@ -69,8 +70,70 @@ def save_checkpoint(org,path:Path):
         raise
     return envelope["sha256"]
 
+def _validate_graph(sg):
+    # Reject lossy coercion before reconstruction.
+    fields={"visits","utility","regimes","edges","last","last_sequence","outcome_ids"}
+    def require(ok):
+        if not ok:raise ValueError("invalid structural graph checkpoint")
+    def text_list(xs):
+        return type(xs) is list and all(type(x) is str for x in xs) and len(set(xs))==len(xs)
+    def number(x):
+        if type(x) not in (int,float):return False
+        try:return math.isfinite(x)
+        except OverflowError:return False
+    require(type(sg) is dict and set(sg)==fields)
+    visits=sg["visits"];utility=sg["utility"];regimes=sg["regimes"]
+    require(type(visits) is dict and all(type(k) is str and type(v) is int and v>=0 for k,v in visits.items()))
+    require(type(utility) is dict and all(type(k) is str and type(v) is list and all(number(x) for x in v) for k,v in utility.items()))
+    require(type(regimes) is dict and all(type(k) is str and text_list(v) for k,v in regimes.items()))
+    require(type(sg["edges"]) is list)
+    seen=set()
+    for row in sg["edges"]:
+        require(type(row) is list and len(row)==3)
+        a,b,n=row
+        require(type(a) is str and type(b) is str and type(n) is int and n>0)
+        require((a,b) not in seen)
+        seen.add((a,b))
+    last=sg["last"];seq=sg["last_sequence"]
+    require((last is None and seq is None) or (type(last) is str and type(seq) is int))
+    require(text_list(sg["outcome_ids"]))
+
+class CheckpointRefusal(ValueError):
+    def __init__(self,code):
+        self.code=code
+        super().__init__(code)
+
+
+def _graph_policy(g):
+    return {"algorithm":"structural-state-graph.v1",
+            "min_transition_samples":g.min_transition_samples,
+            "min_confidence":g.min_confidence,"prior_strength":g.prior_strength}
+
+
+def _validate_policy(policy):
+    keys={"algorithm","min_transition_samples","min_confidence","prior_strength"}
+    if type(policy) is not dict or set(policy)!=keys:
+        raise CheckpointRefusal("INVALID_GRAPH_POLICY")
+    n=policy["min_transition_samples"];c=policy["min_confidence"];p=policy["prior_strength"]
+    if (policy["algorithm"]!="structural-state-graph.v1" or type(n) is not int or n<1
+            or type(c) is not float or not math.isfinite(c) or not 0<=c<=1
+            or type(p) is not float or not math.isfinite(p) or p<=0):
+        raise CheckpointRefusal("INVALID_GRAPH_POLICY")
+
+
+def _unique_object(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:raise CheckpointRefusal("DUPLICATE_CHECKPOINT_KEY")
+        result[key]=value
+    return result
+
 def _validate_payload(payload):
-    if payload.get("schema_version")!=SCHEMA_VERSION:raise ValueError("unsupported brain checkpoint schema")
+    version=payload.get("schema_version")
+    if type(version) is int and version==4:raise CheckpointRefusal("LEGACY_GRAPH_POLICY_UNBOUND")
+    if type(version) is not int or version!=SCHEMA_VERSION:raise ValueError("unsupported brain checkpoint schema")
+    _validate_graph(payload.get("structural_graph"))
+    _validate_policy(payload.get("structural_graph_policy"))
     brain=payload.get("brain",{});potential=float(brain["potential"])
     if not math.isfinite(potential):raise ValueError("non-finite brain potential")
     for v in brain.get("channels",{}).values():
@@ -92,12 +155,14 @@ def _validate_payload(payload):
 
 def load_checkpoint(org,path:Path):
     live=org
-    envelope=json.loads(Path(path).read_text(encoding="utf-8"))
+    envelope=json.loads(Path(path).read_text(encoding="utf-8"),object_pairs_hook=_unique_object)
     payload=envelope.get("payload");expected=envelope.get("sha256")
     if not isinstance(payload,dict) or not expected:raise ValueError("invalid brain checkpoint")
     actual=hashlib.sha256(_canonical(payload).encode()).hexdigest()
     if actual!=expected:raise ValueError("brain checkpoint checksum mismatch")
     _validate_payload(payload)
+    if payload["structural_graph_policy"]!=_graph_policy(org.structural_state_graph):
+        raise CheckpointRefusal("GRAPH_POLICY_MISMATCH")
     # Apply to a deep copy first: malformed nested provenance can never leave
     # the live organism half-restored.
     target=copy.deepcopy(org)
