@@ -422,3 +422,34 @@ def test_nested_and_research_identities_are_not_executable_aliases(monkeypatch):
         assert result['history_sha256'] == {}
         assert result['execution_authority'] is False
         assert result['trading_authorized'] is False
+
+
+@pytest.mark.parametrize('selection', ['BASE', None])
+def test_variant_refusal_real_cli_transport(tmp_path, selection):
+    """Use Grid's actual process ABI, with installed isolation on hosted CI."""
+    bad = request(strategy={'id': 'legacy_grid', 'version': '1.0',
+                            'parameters': {'variant': selection}})
+    raw = canonical_json(bad)
+    req = tmp_path / 'request.json'
+    req.write_bytes(raw)
+    history_dir = tmp_path / 'history'
+    history_dir.mkdir()  # No history: request refusal must take precedence.
+    result = tmp_path / 'result.json'
+    env = dict(os.environ)
+    flags = ['-I'] if sys.flags.isolated else []
+    if not flags:
+        env['PYTHONPATH'] = str(ROOT / 'python')
+    cmd = [sys.executable, *flags, '-m', 'math_backtest', 'run-job',
+           '--request', str(req), '--history-dir', str(history_dir),
+           '--result', str(result)]
+    p = subprocess.run(cmd, env=env, cwd=tmp_path, capture_output=True, timeout=30)
+    assert p.returncode == 2, p.stderr
+    out = json.loads(result.read_bytes())
+    assert set(out) == RESULT_KEYS
+    assert out['job_id'] == bad['job_id']
+    assert out['request_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert (out['status'], out['error'], out['history_sha256'], out['metrics'], out['trades']) == (
+        'FAILED', 'UNSUPPORTED_VARIANT_SELECTION', {}, {}, 0)
+    assert out['execution_authority'] is False and out['trading_authorized'] is False
+    assert list(history_dir.iterdir()) == [] and req.read_bytes() == raw
+    assert result.read_bytes() == canonical_result_bytes(out)
