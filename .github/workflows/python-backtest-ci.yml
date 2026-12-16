@@ -55,7 +55,7 @@ jobs:
         env:
           MATH_BACKTEST_TEST_POSTGRES_DSN: postgresql://math_test:math_test_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/math_universe_test
         shell: bash
-        run: python -I -m pytest -ra --junitxml=math-pytest.xml | tee math-pytest.log
+        run: python -I -m pytest -ra -o verbosity_subtests=1 --junitxml=math-pytest.xml | tee math-pytest.log
       - name: Run explicit installed CLI admission cases
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
@@ -116,7 +116,7 @@ jobs:
         run: python scripts/check-scientific-wheel-inverse.py . "$GITHUB_SHA" | tee math-scientific-inverse.log
       - name: Run installed Math tests on Windows
         shell: bash
-        run: python -I -m pytest -ra --junitxml=math-pytest.xml | tee math-pytest.log
+        run: python -I -m pytest -ra -o verbosity_subtests=1 --junitxml=math-pytest.xml | tee math-pytest.log
       - name: Run explicit installed CLI admission cases
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash

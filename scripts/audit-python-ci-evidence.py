@@ -31,7 +31,12 @@ def audit_report(xml_path, log_path):
     errors = []
     if not cases or unique != len(cases):
         errors.append("EMPTY_OR_DUPLICATE_CASES")
-    if headers["tests"] != len(cases):
+    # pytest>=9 counts each reported subtest in the junit "tests" header but
+    # emits no <testcase> for a passing subtest; reconcile with the console
+    # summary, which reports them only under -o verbosity_subtests=1.
+    subtests = re.search(r"\b(\d+)\s+subtests passed\b", summary[-1]) if summary else None
+    subtests_passed = int(subtests[1]) if subtests else 0
+    if headers["tests"] != len(cases) + subtests_passed:
         errors.append("JUNIT_HEADER_COUNT_MISMATCH")
     for key in ("errors", "failures", "skipped"):
         if headers[key] != counts[key]:
@@ -45,7 +50,8 @@ def audit_report(xml_path, log_path):
         errors.append("LOG_RESULT_COUNT_MISMATCH")
     return {"headers": headers, "actual_cases": len(cases), "unique_cases": unique,
             "actual_outcomes": dict(counts), "collected": collected,
-            "header_delta": headers["tests"] - len(cases), "errors": errors}
+            "header_delta": headers["tests"] - len(cases), "subtests_passed": subtests_passed,
+            "errors": errors}
 
 
 def main(expected_head):
