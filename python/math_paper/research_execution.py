@@ -145,7 +145,8 @@ class FrozenStrategyContext:
     requirements: tuple = ()
     cancel: object = lambda: False
     closed_before_ms: int | None = None
-
+    # Consistency with the enclosing owned record, not source authentication.
+    timed_source_binding: tuple[str, str, str] | None = None
 
     def timed_history(self, request):
         """Evaluate an explicitly timed request over this admitted snapshot.
@@ -157,6 +158,20 @@ class FrozenStrategyContext:
                    and '1m' in (req.timeframes or ('1m',))
                    for req in self.requirements):
             raise ValueError('TIMED_WINDOW_BINDING')
+        binding = self.timed_source_binding
+        if (type(binding) is not tuple or len(binding) != 3 or
+                any(type(value) is not str or not value for value in binding)):
+            raise ValueError('TIMED_SOURCE_BINDING_UNAVAILABLE')
+        if type(request) is not dict:
+            raise ValueError('TIMED_REQUEST_BINDING')
+        source, market = request.get('source'), request.get('market')
+        if (type(source) is not dict or type(market) is not dict or
+                any(type(value) is not str for value in (
+                    source.get('identity'), source.get('source_revision'),
+                    market.get('market_type'))) or
+                (source.get('identity'), source.get('source_revision'),
+                 market.get('market_type')) != binding):
+            raise ValueError('TIMED_SOURCE_BINDING')
         start, end = self._window('candles', '1m')
         return self.store.evaluate_timed_history(
             self.symbol, start, end, self.closed_before_ms, request,
@@ -188,7 +203,8 @@ class FrozenStrategyContext:
 
 
 def execute_frozen_strategy(definition, frozen, symbol, checkpoint=None, start_ms=None, end_ms=None, *,
-                            research_permission=None, cancel=lambda: False, closed_before_ms=None):
+                            research_permission=None, cancel=lambda: False, closed_before_ms=None,
+                            timed_source_binding=None):
     """Run one strategy over a frozen snapshot (``research_snapshot_active``)."""
     require_execution_permission(definition, research_permission)
     if cancel():
@@ -198,7 +214,8 @@ def execute_frozen_strategy(definition, frozen, symbol, checkpoint=None, start_m
     if not requirements_ready(definition, frozen, symbol, start_ms=start_ms, end_ms=end_ms, closed_before_ms=closed_before_ms):
         raise RuntimeError('strategy requirements are not ready')
     impl = definition.implementation()
-    context = FrozenStrategyContext(frozen, symbol, start_ms, end_ms, definition.requirements, cancel, closed_before_ms)
+    context = FrozenStrategyContext(frozen, symbol, start_ms, end_ms, definition.requirements,
+                                    cancel, closed_before_ms, timed_source_binding)
     if hasattr(impl, 'run_context'):
         output = impl.run_context(context, checkpoint=checkpoint)
     else:

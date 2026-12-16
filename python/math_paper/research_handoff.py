@@ -367,7 +367,8 @@ def execute_owned(definition, history, symbol, start_ms, end_ms, result_store, *
     try:
         if cancelled(): raise RuntimeError('CANCELLED')
         result = execute_frozen_strategy(definition, frozen, symbol, checkpoint=checkpoint, start_ms=start_ms, end_ms=end_ms,
-                                         research_permission=research_permission, cancel=cancelled, closed_before_ms=closed_before_ms)
+                                         research_permission=research_permission, cancel=cancelled, closed_before_ms=closed_before_ms,
+                                         timed_source_binding=(source_identity, source_revision, market_type))
         if cancelled() or not lease_validator(): raise RuntimeError('PUBLICATION_FENCED')
         output = asdict(result.output) if is_dataclass(result.output) else result.output
         completed = time.time_ns() // 1000000 if clock_ms is None else clock_ms()

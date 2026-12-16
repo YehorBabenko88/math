@@ -421,6 +421,8 @@ class TimedPaperAdapterTests(unittest.TestCase):
             record = only_record(results)
             self.assertIsNone(validate(record))
             self.assertEqual(record['metrics'], output)
+            self.assertEqual(output['source']['identity'], record['dataset']['source_identity'])
+            self.assertEqual(output['source']['source_revision'], record['source_revision'])
             self.assertIs(record['execution_authority'], False)
             self.assertTrue(math.isclose(output['forecast'], oracle(prices, 30),
                                          rel_tol=1e-12, abs_tol=1e-12))
@@ -457,6 +459,41 @@ class TimedPaperAdapterTests(unittest.TestCase):
                     self.execute_timed(request, rows, results)
                 self.assertEqual(results.complete, {})
                 self.assertEqual(results.begun, results.aborted)
+
+
+    def test_timed_source_mismatch_refused_before_evaluator(self):
+        from unittest.mock import patch
+        for change in (
+            lambda q: q['source'].update(identity='other-source'),
+            lambda q: q['source'].update(source_revision='b' * 40),
+            lambda q: q['market'].update(market_type='spot'),
+        ):
+            with self.subTest(change=change):
+                request, rows = self.make_request([100 + i * .125 for i in range(69)])
+                change(request)
+                results = Results()
+                with patch('history_contract.evaluate_timed_request',
+                           side_effect=AssertionError('mismatch reached evaluator')) as evaluator:
+                    with self.assertRaisesRegex(ValueError, 'TIMED_SOURCE_BINDING'):
+                        self.execute_timed(request, rows, results)
+                    evaluator.assert_not_called()
+                self.assertEqual(results.complete, {})
+                self.assertEqual(results.begun, results.aborted)
+
+    def test_timed_context_without_owned_binding_refuses(self):
+        request, rows = self.make_request([100 + i * .125 for i in range(69)])
+        from math_paper.research_execution import FrozenStrategyContext
+        from unittest.mock import patch
+        frozen, _ = freeze_inputs(DEFINITION, History(rows), 'BTCUSDT',
+                                  0, request['decision_ms'] - 60000)
+        context = FrozenStrategyContext(frozen, 'BTCUSDT', 0,
+                                        request['decision_ms'] - 60000, REQ,
+                                        closed_before_ms=request['decision_ms'])
+        with patch('history_contract.evaluate_timed_request',
+                   side_effect=AssertionError('unbound context reached evaluator')) as evaluator:
+            with self.assertRaisesRegex(ValueError, 'TIMED_SOURCE_BINDING_UNAVAILABLE'):
+                context.timed_history(request)
+            evaluator.assert_not_called()
 
 
 if __name__ == '__main__':
