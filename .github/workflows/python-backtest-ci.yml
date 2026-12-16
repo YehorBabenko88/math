@@ -44,6 +44,12 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r scripts/math-python-ci-requirements.txt
           python -m build --wheel --no-isolation
           python scripts/install-ci-wheel.py
+      - name: Verify installed scientific wheel against committed bytes
+        shell: bash
+        run: python scripts/verify-scientific-wheel.py . "$GITHUB_SHA"
+      - name: Prove installed scientific wheel verifier rejects tampered bytes
+        shell: bash
+        run: python scripts/check-scientific-wheel-inverse.py . "$GITHUB_SHA"
       - name: Run installed Math tests with PostgreSQL
         env:
           MATH_BACKTEST_TEST_POSTGRES_DSN: postgresql://math_test:math_test_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/math_universe_test
@@ -89,6 +95,12 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r scripts/math-python-ci-requirements.txt
           python -m build --wheel --no-isolation
           python scripts/install-ci-wheel.py
+      - name: Verify installed scientific wheel against committed bytes
+        shell: bash
+        run: python scripts/verify-scientific-wheel.py . "$GITHUB_SHA"
+      - name: Prove installed scientific wheel verifier rejects tampered bytes
+        shell: bash
+        run: python scripts/check-scientific-wheel-inverse.py . "$GITHUB_SHA"
       - name: Run installed Math tests on Windows
         run: python -I -m pytest -ra --junitxml=math-pytest.xml
       - name: Run explicit installed CLI admission cases
