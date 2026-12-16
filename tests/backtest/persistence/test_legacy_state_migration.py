@@ -499,3 +499,115 @@ def test_sequence_high_water_fake_source_and_target_floors():
         last, called = con.sequences['math_backtest_learning_log_sequence_seq']
         assert last+int(called) == expected
         assert by_table(migrate_legacy_state(con))['strattester_learning_log']['sequence_high_water']['next_value'] == expected
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+@pytest.mark.parametrize('empty_source', [False, True])
+def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
+    """Fault after sequence adjustment, independent rollback readback and retry."""
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+
+    class InjectedBeforeCommit(RuntimeError):
+        pass
+
+    schema = 'mbt_fault_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        admin.execute(f'CREATE TABLE {schema}.strattester_learning_log(sequence BIGSERIAL PRIMARY KEY,'
+                      'event_id TEXT NOT NULL UNIQUE,decision_id TEXT NOT NULL,horizon TEXT NOT NULL,'
+                      'payload JSONB NOT NULL,payload_hash TEXT NOT NULL,created_at DOUBLE PRECISION NOT NULL,'
+                      'UNIQUE(decision_id,horizon))')
+        if not empty_source:
+            admin.execute(f"INSERT INTO {schema}.strattester_learning_log VALUES "
+                          "(7,'old-event','old-decision','1h','{}'::jsonb,'old-hash',1)")
+        source_seq = f'{schema}.strattester_learning_log_sequence_seq'
+        target_seq = f'{schema}.math_backtest_learning_log_sequence_seq'
+        source_table = f'{schema}.strattester_learning_log'
+        target_table = f'{schema}.math_backtest_learning_log'
+        admin.execute('SELECT setval(%s::regclass,1000,true)', (source_seq,))
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            admin.execute('SELECT setval(%s::regclass,800,true)', (target_seq,))
+
+            def snapshot():
+                return (admin.execute(f'SELECT * FROM {source_table} ORDER BY sequence').fetchall(),
+                        admin.execute(f'SELECT last_value,is_called FROM {source_seq}').fetchone(),
+                        admin.execute(f'SELECT * FROM {target_table} ORDER BY sequence').fetchall(),
+                        admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone())
+
+            original = snapshot()
+            assert original[1:] == ((1000, True), [], (800, True))
+            assert len(original[0]) == (0 if empty_source else 1)
+
+            class FaultConnection:
+                def __init__(self, con):
+                    self.con = con
+                    self.observed = None
+                    self.rollbacks = 0
+
+                def __getattr__(self, name):
+                    return getattr(self.con, name)
+
+                def commit(self):
+                    # Prove the fault is after the actual DB sequence write and row copy,
+                    # not a failure injected before the migration executes.
+                    with self.con.cursor() as cur:
+                        cur.execute(f'SELECT last_value,is_called FROM {target_seq}')
+                        state = cur.fetchone()
+                        cur.execute(f'SELECT * FROM {target_table} ORDER BY sequence')
+                        rows = cur.fetchall()
+                    self.observed = (state, rows)
+                    raise InjectedBeforeCommit('Q exact-cut fault before COMMIT')
+
+                def rollback(self):
+                    self.rollbacks += 1
+                    return self.con.rollback()
+
+            fault = FaultConnection(store.con)
+            with pytest.raises(InjectedBeforeCommit, match='Q exact-cut fault'):
+                migrate_legacy_state(fault)
+            assert fault.rollbacks == 1
+            assert fault.observed is not None
+            assert fault.observed[0] != original[3], 'fault must follow sequence adjustment'
+            assert fault.observed[1] == original[0]
+            # Read on independent, autocommit connection. Old setval implementation
+            # leaks its changed sequence here even though copied rows roll back.
+            assert snapshot() == original, 'Q sequence/row rollback did not preserve the cut'
+            assert fault.observed[0] == (1001, False)
+
+            first = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert first['copied'] == len(original[0])
+            assert first['identity_complete'] is True
+            assert first['sequence_high_water']['next_value'] == 1001
+            assert snapshot() == (original[0], original[1], original[0], (1001, False))
+            second = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert second['copied'] == 0
+            assert second['sequence_high_water']['next_value'] == 1001
+
+            checkpoint = 1000
+            item, created = store.append_learning_log('next-event', 'next-decision', '1h', {'x': 1})
+            assert created and item['sequence'] == checkpoint + 1
+            again, created = store.append_learning_log('next-event', 'next-decision', '1h', {'x': 1})
+            assert not created and again == item
+            # Independent reader of the retained checkpoint; do not lower the fence.
+            rows = admin.execute(f'SELECT sequence,event_id,decision_id,horizon,payload '
+                                 f'FROM {target_table} WHERE sequence>%s ORDER BY sequence',
+                                 (checkpoint,)).fetchall()
+            assert rows == [(1001, 'next-event', 'next-decision', '1h', {'x': 1})]
+            assert admin.execute(f'SELECT last_value,is_called FROM {source_seq}').fetchone() == original[1]
+            assert admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone() == (1001, True)
+
+            # Explicit real-PG inverse control: setval on this existing sequence
+            # survives rollback. Never expect transactional behavior from setval.
+            with store.con.cursor() as cur:
+                cur.execute('SELECT setval(%s::regclass,2000,false)', (target_seq,))
+            store.con.rollback()
+            assert admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone() == (2000, False)
+        finally:
+            store.close()
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
