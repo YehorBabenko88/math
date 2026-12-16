@@ -36,6 +36,8 @@ def audit_report(xml_path, log_path):
     # summary, which reports them only under -o verbosity_subtests=1.
     subtests = re.search(r"\b(\d+)\s+subtests passed\b", summary[-1]) if summary else None
     subtests_passed = int(subtests[1]) if subtests else 0
+    if headers["tests"] > len(cases) and subtests is None:
+        errors.append("SUBTEST_SUMMARY_REQUIRED")
     if headers["tests"] != len(cases) + subtests_passed:
         errors.append("JUNIT_HEADER_COUNT_MISMATCH")
     for key in ("errors", "failures", "skipped"):
@@ -51,6 +53,7 @@ def audit_report(xml_path, log_path):
     return {"headers": headers, "actual_cases": len(cases), "unique_cases": unique,
             "actual_outcomes": dict(counts), "collected": collected,
             "header_delta": headers["tests"] - len(cases), "subtests_passed": subtests_passed,
+            "subtest_summary_present": subtests is not None,
             "errors": errors}
 
 

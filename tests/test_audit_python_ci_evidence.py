@@ -1,5 +1,6 @@
 """The CI evidence audit must reconcile real pytest junit output with subtests."""
 import importlib.util
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -57,3 +58,40 @@ def test_header_inflation_without_subtests_is_refused(audit, tmp_path):
     assert 'tests="1"' in raw
     xml.write_text(raw.replace('tests="1"', 'tests="5"', 1), encoding="utf-8")
     assert "JUNIT_HEADER_COUNT_MISMATCH" in audit.audit_report(xml, log)["errors"]
+
+
+def test_missing_subtest_summary_is_refused(audit, tmp_path):
+    xml, log = _run(tmp_path, """
+        import unittest
+        class T(unittest.TestCase):
+            def test_loop(self):
+                for i in range(4):
+                    with self.subTest(i=i):
+                        pass
+    """)
+    original_xml = xml.read_bytes()
+    original_log = log.read_text(encoding="utf-8")
+    good = audit.audit_report(xml, log)
+    assert good["errors"] == []
+    assert good["header_delta"] == 4
+    # Model the default console verbosity: preserve the real XML and remove
+    # only the explicit passing-subtests count from the real console summary.
+    hidden, changed = re.subn(r", 4 subtests passed(?= in )", "", original_log)
+    assert changed == 1
+    log.write_text(hidden, encoding="utf-8")
+    bad = audit.audit_report(xml, log)
+    assert "SUBTEST_SUMMARY_REQUIRED" in bad["errors"]
+    assert "JUNIT_HEADER_COUNT_MISMATCH" in bad["errors"]
+    assert bad["subtest_summary_present"] is False
+    assert good["subtest_summary_present"] is True
+    assert xml.read_bytes() == original_xml
+    log.write_text(original_log, encoding="utf-8")
+    assert audit.audit_report(xml, log)["errors"] == []
+
+
+def test_no_subtests_does_not_require_summary(audit, tmp_path):
+    xml, log = _run(tmp_path, "def test_one(): pass")
+    report = audit.audit_report(xml, log)
+    assert report["errors"] == []
+    assert report["header_delta"] == 0
+    assert report["subtest_summary_present"] is False
