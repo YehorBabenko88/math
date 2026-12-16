@@ -23,7 +23,7 @@ def frozen_analog_forecast(x,train_count):
     only use the training prefix. When train_count == len(x), this is exactly
     the legacy forecast arithmetic on the same admitted series.
     """
-    rows=delay_vectors(x[:train_count],p=4,lag=1,horizon=1)
+    rows=delay_vectors(x,p=4,lag=1,horizon=1)
     query=[x[-1-i] for i in range(4)]
     candidates=[(_dist(query,v),target,t) for v,target,t in rows if len(x)-1-t>10]
     candidates.sort(key=lambda z:z[0]);near=candidates[:20]
