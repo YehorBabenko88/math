@@ -74,14 +74,23 @@ class StructuralStateGraph:
         total=sum(n for _,n in outs)
         if not total:return TransitionForecast(source,(),0.0,0.0,False,0,self.prior_strength)
         k=len(outs)
-        denom=total+self.prior_strength*k
-        if isfinite(denom):
-            probabilities=((t,(n+self.prior_strength)/denom,n) for t,n in outs)
+        try:
+            denom=total+self.prior_strength*k
+        except OverflowError:
+            # Python converts the unbounded count to float before addition.
+            # Preserve exact counts and the binary-float prior as a rational;
+            # integer true division rounds only the final bounded probability.
+            prior_num,prior_den=self.prior_strength.as_integer_ratio()
+            exact_denom=total*prior_den+prior_num*k
+            probabilities=((t,(n*prior_den+prior_num)/exact_denom,n) for t,n in outs)
         else:
-            scale=max(total,self.prior_strength)
-            scaled_prior=self.prior_strength/scale
-            scaled_denom=total/scale+scaled_prior*k
-            probabilities=((t,(n/scale+scaled_prior)/scaled_denom,n) for t,n in outs)
+            if isfinite(denom):
+                probabilities=((t,(n+self.prior_strength)/denom,n) for t,n in outs)
+            else:
+                scale=max(total,self.prior_strength)
+                scaled_prior=self.prior_strength/scale
+                scaled_denom=total/scale+scaled_prior*k
+                probabilities=((t,(n/scale+scaled_prior)/scaled_denom,n) for t,n in outs)
         ranked=tuple(sorted(probabilities,key=lambda x:(-x[1],x[0])))
         entropy=-sum(p*log2(p) for _,p,_ in ranked if p>0)
         max_entropy=log2(k) if k>1 else 0.0

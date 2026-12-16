@@ -1,6 +1,6 @@
 """Deterministic checkpointing for scientific-organism adaptive state."""
 from __future__ import annotations
-import hashlib,json,math,copy,os
+import hashlib,json,math,copy,os,tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from .homeostasis import ChannelLifecycle
@@ -50,10 +50,16 @@ def save_checkpoint(org,path:Path):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     payload=export_state(org);_validate_graph(payload["structural_graph"]);_validate_policy(payload["structural_graph_policy"]);raw=_canonical(payload)
     envelope={"payload":payload,"sha256":hashlib.sha256(raw.encode()).hexdigest()}
-    tmp=path.with_suffix(path.suffix+".tmp")
     raw_envelope=_canonical(envelope)
+    tmp=None
     try:
-        with open(tmp,"w",encoding="utf-8") as fh:
+        # Each writer owns its staging file. Atomic replace publishes that
+        # writer's bytes (last successful replace wins); the returned digest
+        # identifies that publication, not a promise of future path contents.
+        # Callers must snapshot a quiescent organism and order live restores.
+        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",
+                dir=path.parent,prefix=".checkpoint-",suffix=".tmp",delete=False) as fh:
+            tmp=Path(fh.name)
             fh.write(raw_envelope);fh.flush();os.fsync(fh.fileno())
         os.replace(tmp,path)
         # Persist the directory entry where supported so power loss cannot
@@ -65,8 +71,9 @@ def save_checkpoint(org,path:Path):
         except OSError:
             pass
     except BaseException:
-        try:tmp.unlink(missing_ok=True)
-        except OSError:pass
+        if tmp is not None:
+            try:tmp.unlink(missing_ok=True)
+            except OSError:pass
         raise
     return envelope["sha256"]
 
