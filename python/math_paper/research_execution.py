@@ -146,6 +146,22 @@ class FrozenStrategyContext:
     cancel: object = lambda: False
     closed_before_ms: int | None = None
 
+
+    def timed_history(self, request):
+        """Evaluate an explicitly timed request over this admitted snapshot.
+
+        No new execution authority; existing strategy permission and data
+        readiness still gate the enclosing owned execution.
+        """
+        if not any(getattr(req.dataset, 'value', req.dataset) == 'candles'
+                   and '1m' in (req.timeframes or ('1m',))
+                   for req in self.requirements):
+            raise ValueError('TIMED_WINDOW_BINDING')
+        start, end = self._window('candles', '1m')
+        return self.store.evaluate_timed_history(
+            self.symbol, start, end, self.closed_before_ms, request,
+            cancel=self.cancel)
+
     def candles(self, timeframe='1m'):
         start, end = self._window('candles', timeframe)
         for row in self.store.iter_candles(self.symbol, timeframe, start_ms=start, end_ms=end):

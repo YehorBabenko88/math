@@ -384,5 +384,80 @@ class SnapshotRosterAdmissionTests(unittest.TestCase):
         self.assertEqual(results.complete, {})
 
 
+class TimedPaperAdapterTests(unittest.TestCase):
+    """Reuse I's independent oracle through actual frozen owned execution."""
+
+    def make_request(self, prices):
+        from test_i_causal_suffix import fixture
+        request = fixture(prices)
+        rows = [candle(r['event_start_ms'], **r) for r in request.pop('rows')]
+        return request, rows
+
+    def execute_timed(self, request, rows, results):
+        class TimedStrategy:
+            def run_context(self, context, checkpoint=None):
+                return context.timed_history(request)
+
+        definition = StrategyDefinition('timed-fixture', '1', REQ, TimedStrategy)
+        decision = len(rows) * 60000
+        return execute_owned(
+            definition, History(rows), 'BTCUSDT', 0, decision - 60000,
+            results, closed_before_ms=decision, clock_ms=lambda: decision,
+            **dict(META, source_identity='fixture'))
+
+    def test_unfitted_suffix_preserves_forecast_through_owned_adapter(self):
+        import math
+        import hashlib
+        from test_i_causal_suffix import fixture, oracle, canonical
+        prefix = [100 + i * .125 for i in range(30)]
+        query = [300., 301., 302., 303.]
+        series = (prefix + [180.] * 35 + query,
+                  prefix + [300., 301., 302., 303., 500.] * 7 + query)
+        outputs = []
+        for prices in series:
+            request, rows = self.make_request(prices)
+            results = Results()
+            output = self.execute_timed(request, rows, results).output
+            record = only_record(results)
+            self.assertIsNone(validate(record))
+            self.assertEqual(record['metrics'], output)
+            self.assertIs(record['execution_authority'], False)
+            self.assertTrue(math.isclose(output['forecast'], oracle(prices, 30),
+                                         rel_tol=1e-12, abs_tol=1e-12))
+            self.assertEqual(output['request_digest'],
+                             hashlib.sha256(canonical(fixture(prices))).hexdigest())
+            self.assertEqual(output['forecast_target_event_end_ms'],
+                             request['decision_ms'] + 60000)
+            self.assertEqual(output['source_authenticity'], 'NOT_EVALUATED_BY_MATH')
+            for key in ('execution_authority', 'training_authorized', 'trading_authorized'):
+                self.assertIs(output[key], False)
+            outputs.append((output, record))
+        a, b = outputs
+        self.assertEqual(a[0]['forecast'], b[0]['forecast'])
+        self.assertNotEqual(a[0]['volatility'], b[0]['volatility'])
+        self.assertNotEqual(a[0]['prefix_digest'], b[0]['prefix_digest'])
+        self.assertNotEqual(a[1]['dataset']['fingerprint'], b[1]['dataset']['fingerprint'])
+
+    def test_future_or_missing_row_clock_never_publishes(self):
+        for change, reason in (
+            (lambda q, r: r[-1].update(available_at_ms=q['decision_ms'] + 1),
+             'FEATURE_LOOKAHEAD'),
+            (lambda q, r: r[-1].pop('available_at_ms'), 'TIMED_ROW_BINDING'),
+            (lambda q, r: r[-1].update(event_start_ms=r[-1]['open_time'] - 60000),
+             'TIMED_ROW_BINDING'),
+            (lambda q, r: q.update(decision_ms=q['decision_ms'] + 60000),
+             'TIMED_REQUEST_BINDING'),
+            (lambda q, r: q.update(rows=[]), 'TIMED_REQUEST_BINDING'),
+        ):
+            with self.subTest(reason=reason):
+                request, rows = self.make_request([100 + i * .125 for i in range(69)])
+                change(request, rows)
+                results = Results()
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.execute_timed(request, rows, results)
+                self.assertEqual(results.complete, {})
+                self.assertEqual(results.begun, results.aborted)
+
+
 if __name__ == '__main__':
     unittest.main()
