@@ -107,6 +107,12 @@ def require_installed_boundary():
       <venv-python> -I /absolute/path/to/this_test.py --require-installed
     No wheel build, package installation or deployment is performed here.
     """
+    require_installed_provenance()
+    _research_schema_refusal(isolated=True)
+
+
+def require_installed_provenance():
+    """Shared installed Python/JS boundary witness; no worker subprocess."""
     import hashlib
     import importlib.metadata
     import json
@@ -184,7 +190,6 @@ def require_installed_boundary():
     if worker._runner().resolve() != expected_runner.resolve():
         raise RuntimeError("installed scientific worker selected a foreign bundle")
 
-    _research_schema_refusal(isolated=True)
 
 
 def _verify_record_bytes(entry, raw):

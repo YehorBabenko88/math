@@ -10,7 +10,7 @@ import subprocess
 import sys
 import unittest
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from test_history_timed import request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -45,6 +45,10 @@ def run(q, *, source=False, env=None):
                 pathlib.Path(spec.origin).resolve() != expected or
                 not any(str(entry) == 'history_scientific_worker.py' for entry in dist.files or ())):
             raise AssertionError('installed joint worker origin/RECORD mismatch')
+        # Reuse M's installed boundary witness: the JS closure and the actual
+        # worker-selected runner must come from the same distribution RECORD.
+        from test_market_compute_operation_route_fence import require_installed_provenance
+        require_installed_provenance()
     if source or spec is None or pathlib.Path(spec.origin).resolve() == checkout_worker.resolve():
         command = [sys.executable, '-I', '-S', '-B', str(checkout_worker), node]
     else:
@@ -55,6 +59,36 @@ def run(q, *, source=False, env=None):
 
 
 class JointContract(unittest.TestCase):
+    @unittest.skipUnless(sys.flags.isolated, "requires installed python -I")
+    def test_installed_joint_refuses_foreign_or_unrecorded_js_runner(self):
+        import history_scientific_worker as worker
+
+        q = joint_request()
+        baseline = run(q)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr.decode())
+        runner = worker._runner().resolve()
+        checkout_runner = ROOT / "scripts/history/scientific-stdio.mjs"
+        self.assertNotEqual(runner, checkout_runner.resolve())
+        with patch.object(worker, "_runner", return_value=checkout_runner):
+            with self.assertRaisesRegex(RuntimeError, "installed scientific worker selected a foreign bundle"):
+                run(q)
+
+        dist = importlib.metadata.distribution("math-sdk")
+        records = list(dist.files or ())
+        filtered = [entry for entry in records
+                    if pathlib.Path(dist.locate_file(entry)).resolve() != runner]
+        self.assertEqual(len(records) - len(filtered), 1)
+        # Use the actual installed RECORD minus exactly its runner entry.
+        # No writes to the wheel, site-packages, or source checkout.
+        unrecorded = Mock(wraps=dist)
+        unrecorded.files = filtered
+        with patch.object(importlib.metadata, "distribution", return_value=unrecorded):
+            with self.assertRaisesRegex(RuntimeError, "module absent from installed distribution RECORD"):
+                run(q)
+        restored = run(q)
+        self.assertEqual(restored.returncode, 0, restored.stderr.decode())
+        self.assertEqual(restored.stdout, baseline.stdout)
+
     def test_actual_child_does_not_generate_bytecode(self):
         with tempfile.TemporaryDirectory() as directory:
             staged = pathlib.Path(directory)
