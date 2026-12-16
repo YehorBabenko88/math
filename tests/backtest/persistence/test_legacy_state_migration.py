@@ -503,7 +503,8 @@ def test_sequence_high_water_fake_source_and_target_floors():
 
 @pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
 @pytest.mark.parametrize('empty_source', [False, True])
-def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
+@pytest.mark.parametrize('target_wins', [False, True], ids=['source-wins','target-wins'])
+def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source, target_wins):
     """Fault after sequence adjustment, independent rollback readback and retry."""
     psycopg = pytest.importorskip('psycopg')
     from psycopg.conninfo import make_conninfo
@@ -527,10 +528,15 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
         target_seq = f'{schema}.math_backtest_learning_log_sequence_seq'
         source_table = f'{schema}.strattester_learning_log'
         target_table = f'{schema}.math_backtest_learning_log'
-        admin.execute('SELECT setval(%s::regclass,1000,true)', (source_seq,))
+        source_last = 800 if target_wins else 1000
+        target_last = 1500 if target_wins else 800
+        checkpoint = max(source_last, target_last)
+        expected_next = checkpoint + 1
+        expected_state = (target_last, True) if target_wins else (expected_next, False)
+        admin.execute('SELECT setval(%s::regclass,%s,true)', (source_seq, source_last))
         store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
         try:
-            admin.execute('SELECT setval(%s::regclass,800,true)', (target_seq,))
+            admin.execute('SELECT setval(%s::regclass,%s,true)', (target_seq, target_last))
 
             def snapshot():
                 return (admin.execute(f'SELECT * FROM {source_table} ORDER BY sequence').fetchall(),
@@ -539,7 +545,7 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
                         admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone())
 
             original = snapshot()
-            assert original[1:] == ((1000, True), [], (800, True))
+            assert original[1:] == ((source_last, True), [], (target_last, True))
             assert len(original[0]) == (0 if empty_source else 1)
 
             class FaultConnection:
@@ -552,8 +558,8 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
                     return getattr(self.con, name)
 
                 def commit(self):
-                    # Prove the fault is after the actual DB sequence write and row copy,
-                    # not a failure injected before the migration executes.
+                    # Prove the fault is after row copy and sequence handling.
+                    # A sufficient target floor must not be rewritten.
                     with self.con.cursor() as cur:
                         cur.execute(f'SELECT last_value,is_called FROM {target_seq}')
                         state = cur.fetchone()
@@ -571,23 +577,22 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
                 migrate_legacy_state(fault)
             assert fault.rollbacks == 1
             assert fault.observed is not None
-            assert fault.observed[0] != original[3], 'fault must follow sequence adjustment'
             assert fault.observed[1] == original[0]
             # Read on independent, autocommit connection. Old setval implementation
             # leaks its changed sequence here even though copied rows roll back.
             assert snapshot() == original, 'Q sequence/row rollback did not preserve the cut'
-            assert fault.observed[0] == (1001, False)
+            assert fault.observed[0] == expected_state
+            assert (fault.observed[0] == original[3]) == target_wins
 
             first = by_table(store.migrate_legacy_state())['strattester_learning_log']
             assert first['copied'] == len(original[0])
             assert first['identity_complete'] is True
-            assert first['sequence_high_water']['next_value'] == 1001
-            assert snapshot() == (original[0], original[1], original[0], (1001, False))
+            assert first['sequence_high_water']['next_value'] == expected_next
+            assert snapshot() == (original[0], original[1], original[0], expected_state)
             second = by_table(store.migrate_legacy_state())['strattester_learning_log']
             assert second['copied'] == 0
-            assert second['sequence_high_water']['next_value'] == 1001
+            assert second['sequence_high_water']['next_value'] == expected_next
 
-            checkpoint = 1000
             item, created = store.append_learning_log('next-event', 'next-decision', '1h', {'x': 1})
             assert created and item['sequence'] == checkpoint + 1
             again, created = store.append_learning_log('next-event', 'next-decision', '1h', {'x': 1})
@@ -596,9 +601,9 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source):
             rows = admin.execute(f'SELECT sequence,event_id,decision_id,horizon,payload '
                                  f'FROM {target_table} WHERE sequence>%s ORDER BY sequence',
                                  (checkpoint,)).fetchall()
-            assert rows == [(1001, 'next-event', 'next-decision', '1h', {'x': 1})]
+            assert rows == [(expected_next, 'next-event', 'next-decision', '1h', {'x': 1})]
             assert admin.execute(f'SELECT last_value,is_called FROM {source_seq}').fetchone() == original[1]
-            assert admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone() == (1001, True)
+            assert admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone() == (expected_next, True)
 
             # Explicit real-PG inverse control: setval on this existing sequence
             # survives rollback. Never expect transactional behavior from setval.
