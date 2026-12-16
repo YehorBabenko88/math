@@ -280,3 +280,27 @@ test('proof substitution: changed proof is rejected even when goal stays fixed',
  const invalid=JSON.stringify({goal,proof:intro(Q,assumption(0))});
  assert.throws(()=>verifyExpectedClosedImplicationProofJson(invalid,expected),/Proof does not establish goal/);
 });
+
+// Each goal is independently provable; rejection must depend on the caller's
+// exact expected goal, not on the substituted document being invalid.
+{
+ const forms=[P,Q,R,imp(P,Q),imp(Q,P),imp(P,imp(Q,R)),imp(imp(P,Q),R)];
+ const examples=forms.map(a=>({goal:imp(a,a),proof:intro(a,assumption(0))}));
+ assert.equal(new Set(examples.map(e=>JSON.stringify(e.goal))).size,7);
+ for(const [i,document] of examples.entries())for(const [j,expected] of examples.entries()){
+  test(`K goal binding: valid theorem ${i} against valid target ${j}`,()=>{
+   assert.equal(allTrueUnder(document.goal,[]),true);
+   assert.equal(allTrueUnder(expected.goal,[]),true);
+   const wire=JSON.stringify(document),target=JSON.stringify(expected.goal);
+   assert.equal(verifyClosedImplicationProofJson(wire).isClosedTheorem,true);
+   assert.equal(verifyClosedImplicationProofJson(JSON.stringify(expected)).isClosedTheorem,true);
+   if(i===j){
+    const receipt=verifyExpectedClosedImplicationProofJson(wire,target);
+    assert.equal(receipt.isClosedTheorem,true);
+    assert.equal(receipt.formalStatus,'CHECKED_IN_EXPERIMENTAL_KERNEL');
+   }else{
+    assert.throws(()=>verifyExpectedClosedImplicationProofJson(wire,target),/Unexpected theorem goal/);
+   }
+  });
+ }
+}
