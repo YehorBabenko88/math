@@ -27,7 +27,9 @@ Request (``math.backtest.job.v1``), closed key sets::
 * ``timeframe``: one of ``market_store.TIMEFRAME_MS`` and one the strategy's
   candle requirement accepts.
 * ``strategy.parameters`` / ``options``: must be empty objects in v1 (no
-  registered strategy declares parameters; no options are defined).
+  registered strategy declares parameters; no options are defined). For
+  ``legacy_grid@1.0`` the literal ``strategy.parameters.variant`` key is
+  refused as ``UNSUPPORTED_VARIANT_SELECTION``; it is not a selector.
 * ``initial_capital``: positive plain decimal string (``"1000"``, ``"250.5"``).
 
 Result (``math.backtest.result.v1``)::
@@ -104,7 +106,7 @@ _DECIMAL = re.compile(r'(0|[1-9][0-9]{0,29})(\.[0-9]{1,18})?')
 ERROR_CODES = frozenset((
     # request
     'INVALID_REQUEST', 'UNSUPPORTED_SCHEMA', 'UNKNOWN_FIELD', 'MISSING_FIELD', 'INVALID_JOB_ID',
-    'INVALID_STRATEGY', 'UNKNOWN_STRATEGY', 'UNSUPPORTED_PARAMETERS', 'INVALID_SYMBOLS',
+    'INVALID_STRATEGY', 'UNKNOWN_STRATEGY', 'UNSUPPORTED_PARAMETERS', 'UNSUPPORTED_VARIANT_SELECTION', 'INVALID_SYMBOLS',
     'INVALID_WINDOW', 'INVALID_TIMEFRAME', 'UNSUPPORTED_TIMEFRAME', 'INVALID_DECIMAL',
     'UNSUPPORTED_OPTION',
     # history
@@ -216,6 +218,8 @@ def validate_request(request, registry=None):
     definition = _strategy_definition(registry or default_registry(), strategy['id'], strategy['version'])
     if definition is None:
         raise ContractError('UNKNOWN_STRATEGY', f"{strategy['id']}@{strategy['version']}")
+    if (definition.id, definition.version) == ('legacy_grid', '1.0') and 'variant' in strategy['parameters']:
+        raise ContractError('UNSUPPORTED_VARIANT_SELECTION')
     if strategy['parameters']:
         raise ContractError('UNSUPPORTED_PARAMETERS', ','.join(sorted(strategy['parameters'])))
     if timeframe not in _candle_timeframes(definition):
