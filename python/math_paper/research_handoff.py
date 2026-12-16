@@ -177,6 +177,63 @@ class FrozenDatasets:
             raise ValueError('snapshot symbol mismatch')
         return self.entries[(dataset, timeframe)]
 
+
+    def evaluate_timed_history(self, symbol, start_ms, end_ms, decision_ms, request, *, cancel):
+        """Opt-in local adapter to the existing timed history evaluator.
+
+        The caller supplies source pins, not rows. Use only the exact frozen
+        1m candle window; never infer source clocks or authenticate the pins.
+        This is not a remote endpoint or a resource/authority grant.
+        """
+        from history_contract import evaluate_timed_request
+
+        if (type(request) is not dict or 'rows' in request or
+                type(decision_ms) is not int or
+                type(request.get('decision_ms')) is not int or
+                request['decision_ms'] != decision_ms):
+            raise ValueError('TIMED_REQUEST_BINDING')
+        market = request.get('market')
+        if type(market) is not dict or market.get('symbol') != symbol:
+            raise ValueError('TIMED_MARKET_BINDING')
+        if (type(start_ms) is not int or type(end_ms) is not int or
+                not 0 <= start_ms <= end_ms <= 2**53-1 or
+                start_ms % 60000 or end_ms % 60000):
+            raise ValueError('TIMED_WINDOW_BINDING')
+        count = (end_ms - start_ms) // 60000 + 1
+        if not 20 <= count <= 2000:
+            raise ValueError('ROWS_OR_TRAIN')
+        if cancel():
+            raise InterruptedError('research cancelled')
+        try:
+            entry = self._entry(symbol, 'candles', '1m')
+        except KeyError as exc:
+            raise ValueError('TIMED_WINDOW_BINDING') from exc
+        times, sealed = entry['times'], entry['rows']
+        if (len(times) != count or len(sealed) != count or
+                times[0] != start_ms or times[-1] != end_ms):
+            raise ValueError('TIMED_WINDOW_BINDING')
+
+        fields = ('open', 'high', 'low', 'close', 'volume', 'event_start_ms',
+                  'event_end_ms', 'source_event_start_ms', 'source_event_end_ms',
+                  'available_at_ms', 'watermark_ms', 'revision', 'source_receipt_hash')
+        rows = []
+        for i, raw in enumerate(sealed):
+            if cancel():
+                raise InterruptedError('research cancelled')
+            row = json.loads(raw)
+            if (times[i] != start_ms + i * 60000 or
+                    type(row.get('event_start_ms')) is not int or
+                    row['event_start_ms'] != times[i] or
+                    any(key not in row for key in fields)):
+                raise ValueError('TIMED_ROW_BINDING')
+            rows.append({key: row[key] for key in fields})
+        if cancel():
+            raise InterruptedError('research cancelled')
+        result = evaluate_timed_request(dict(request, rows=rows))
+        if cancel():
+            raise InterruptedError('research cancelled')
+        return result
+
     def iter_candles(self, symbol, timeframe, start_ms=None, end_ms=None):
         return iter(x for x in self._entry(symbol, 'candles', timeframe)['objects']
                     if (start_ms is None or x.open_time >= start_ms) and (end_ms is None or x.open_time <= end_ms))
