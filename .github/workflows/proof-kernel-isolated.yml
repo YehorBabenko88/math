@@ -5,12 +5,14 @@ on:
       - 'src/proof-kernel.mjs'
       - 'tests/proof-kernel.test.mjs'
       - 'tests/proof-kernel-independent-property.test.mjs'
+      - 'tests/proof-kernel-exact-wire.test.mjs'
       - '.github/workflows/proof-kernel-isolated.yml'
   push:
     paths:
       - 'src/proof-kernel.mjs'
       - 'tests/proof-kernel.test.mjs'
       - 'tests/proof-kernel-independent-property.test.mjs'
+      - 'tests/proof-kernel-exact-wire.test.mjs'
       - '.github/workflows/proof-kernel-isolated.yml'
 permissions:
   contents: read
@@ -31,4 +33,4 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Run isolated proof-kernel tests
-        run: node --test tests/proof-kernel.test.mjs tests/proof-kernel-independent-property.test.mjs
+        run: node --test tests/proof-kernel.test.mjs tests/proof-kernel-independent-property.test.mjs tests/proof-kernel-exact-wire.test.mjs
