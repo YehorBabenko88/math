@@ -68,7 +68,9 @@ def test_completed_result_shape_and_real_strategy_metrics():
     assert result['history_sha256'] == {'BTCUSDT': hashlib.sha256(canonical_json(history())).hexdigest()}
     sym = result['metrics']['per_symbol']['BTCUSDT']
     assert sym['candles_processed'] == N
-    assert len(sym['variants']) == 28  # legacy_grid's 28 variants
+    from math_backtest.strategies.builtin.legacy_grid import legacy_variants
+    assert len(sym['variants']) == 28
+    assert set(sym['variants']) == set(legacy_variants())
     assert result['trades'] == sum(v['trades'] for v in sym['variants'].values()) > 0
     base = sym['variants']['BASE']
     assert base['wins'] + base['losses'] <= base['trades']
@@ -377,3 +379,77 @@ def test_cli_subprocess_exit_codes(tmp_path):
     usage = subprocess.run([sys.executable, '-m', 'math_backtest', 'run-job'], env=env, cwd=tmp_path,
                            capture_output=True)
     assert usage.returncode == 2
+
+
+# Math G r83: nested identity is not a selection API.
+@pytest.mark.parametrize('selection', ['BASE', 'LOW_FIRST_TOUCH', 'not-a-variant', None, [], {}, ''])
+def test_variant_selection_refused_before_execution(selection, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('refused selection reached execution')
+    monkeypatch.setattr(contract, 'execute_strategy', forbidden)
+    bad = request(strategy={'id': 'legacy_grid', 'version': '1.0',
+                            'parameters': {'variant': selection}})
+    with pytest.raises(ContractError) as exc:
+        validate_request(bad)
+    assert exc.value.code == 'UNSUPPORTED_VARIANT_SELECTION'
+    result = run_backtest(bad, {})
+    assert (result['status'], result['error'], result['metrics'], result['trades']) == (
+        'FAILED', 'UNSUPPORTED_VARIANT_SELECTION', {}, 0)
+    assert result['history_sha256'] == {}
+    assert result['execution_authority'] is False
+    assert result['trading_authorized'] is False
+
+
+def test_nested_and_research_identities_are_not_executable_aliases(monkeypatch):
+    from math_backtest.strategies.builtin.legacy_grid import legacy_variants
+    from math_backtest.strategies.registry import default_registry
+    from math_paper.strategy_catalog import research_strategy_catalog
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('unregistered identity reached execution')
+    monkeypatch.setattr(contract, 'execute_strategy', forbidden)
+    assert {(d.id, d.version) for d in default_registry().discover()} == {('legacy_grid', '1.0')}
+    research = research_strategy_catalog()
+    assert len(research) == 8
+    assert sum(d.generator is None for d in research) == 4
+    identities = [(name, '1.0') for name in legacy_variants()]
+    identities += [(d.id, version) for d in research for version in (d.version, '1.0')]
+    for identity, version in identities:
+        bad = request(strategy={'id': identity, 'version': version, 'parameters': {}})
+        result = run_backtest(bad, {})
+        assert (result['status'], result['error'], result['trades'], result['metrics']) == (
+            'FAILED', 'UNKNOWN_STRATEGY', 0, {})
+        assert result['history_sha256'] == {}
+        assert result['execution_authority'] is False
+        assert result['trading_authorized'] is False
+
+
+@pytest.mark.parametrize('selection', ['BASE', None])
+def test_variant_refusal_real_cli_transport(tmp_path, selection):
+    """Use Grid's actual process ABI, with installed isolation on hosted CI."""
+    bad = request(strategy={'id': 'legacy_grid', 'version': '1.0',
+                            'parameters': {'variant': selection}})
+    raw = canonical_json(bad)
+    req = tmp_path / 'request.json'
+    req.write_bytes(raw)
+    history_dir = tmp_path / 'history'
+    history_dir.mkdir()  # No history: request refusal must take precedence.
+    result = tmp_path / 'result.json'
+    env = dict(os.environ)
+    flags = ['-I'] if sys.flags.isolated else []
+    if not flags:
+        env['PYTHONPATH'] = str(ROOT / 'python')
+    cmd = [sys.executable, *flags, '-m', 'math_backtest', 'run-job',
+           '--request', str(req), '--history-dir', str(history_dir),
+           '--result', str(result)]
+    p = subprocess.run(cmd, env=env, cwd=tmp_path, capture_output=True, timeout=30)
+    assert p.returncode == 2, p.stderr
+    out = json.loads(result.read_bytes())
+    assert set(out) == RESULT_KEYS
+    assert out['job_id'] == bad['job_id']
+    assert out['request_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert (out['status'], out['error'], out['history_sha256'], out['metrics'], out['trades']) == (
+        'FAILED', 'UNSUPPORTED_VARIANT_SELECTION', {}, {}, 0)
+    assert out['execution_authority'] is False and out['trading_authorized'] is False
+    assert list(history_dir.iterdir()) == [] and req.read_bytes() == raw
+    assert result.read_bytes() == canonical_result_bytes(out)
