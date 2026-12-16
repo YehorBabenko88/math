@@ -7,7 +7,7 @@ cannot silently become execution authority.
 from __future__ import annotations
 from dataclasses import dataclass
 from collections import Counter,defaultdict
-from math import log2,isfinite
+from math import log2,isfinite,fsum
 
 @dataclass(frozen=True)
 class StateNode:
@@ -54,13 +54,19 @@ class StructuralStateGraph:
 
     def observe(self,signature:str,*,regime:str,utility:float=0.0):
         """Compatibility path for synchronous observations."""
+        utility=float(utility)
+        if not isfinite(utility):raise ValueError("non-finite structural utility")
         seq=0 if self._last_sequence is None else self._last_sequence+1
         self.observe_state(signature,regime=regime,sequence=seq)
         self.observe_outcome(signature,utility=utility)
 
     def node(self,signature:str):
         xs=self._utility.get(signature,[])
-        return StateNode(signature,self._visits[signature],sum(xs)/len(xs) if xs else 0.0,
+        mean=sum(xs)/len(xs) if xs else 0.0
+        if xs and not isfinite(mean):
+            scale=max(map(abs,xs))
+            mean=(fsum(x/scale for x in xs)/len(xs))*scale
+        return StateNode(signature,self._visits[signature],mean,
                          tuple(sorted(self._regimes.get(signature,set()))))
 
     def forecast(self,source:str):
@@ -69,7 +75,14 @@ class StructuralStateGraph:
         if not total:return TransitionForecast(source,(),0.0,0.0,False,0,self.prior_strength)
         k=len(outs)
         denom=total+self.prior_strength*k
-        ranked=tuple(sorted(((t,(n+self.prior_strength)/denom,n) for t,n in outs),key=lambda x:(-x[1],x[0])))
+        if isfinite(denom):
+            probabilities=((t,(n+self.prior_strength)/denom,n) for t,n in outs)
+        else:
+            scale=max(total,self.prior_strength)
+            scaled_prior=self.prior_strength/scale
+            scaled_denom=total/scale+scaled_prior*k
+            probabilities=((t,(n/scale+scaled_prior)/scaled_denom,n) for t,n in outs)
+        ranked=tuple(sorted(probabilities,key=lambda x:(-x[1],x[0])))
         entropy=-sum(p*log2(p) for _,p,_ in ranked if p>0)
         max_entropy=log2(k) if k>1 else 0.0
         concentration=1.0 if max_entropy==0 else max(0.0,1-entropy/max_entropy)
