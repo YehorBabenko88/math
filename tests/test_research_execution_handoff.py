@@ -315,5 +315,74 @@ class HandoffTests(unittest.TestCase):
             produce(ob)
 
 
+class SnapshotRosterAdmissionTests(unittest.TestCase):
+    def test_duplicate_window_reads_once(self):
+        definition = StrategyDefinition('dup', '1', (
+            DataRequirement('candles', ('1m', '1m')),
+            DataRequirement('candles', ('1m',))), SumStrategy)
+        history = History([candle(0)])
+        frozen, payload = freeze_inputs(definition, history, 'BTCUSDT', 0, 0)
+        self.assertEqual(history.calls, 1)
+        self.assertEqual(len(payload), 1)
+        self.assertEqual(next(frozen.iter_candles('BTCUSDT', '1m')).close, 2)
+
+    def test_invalid_later_descriptor_refuses_before_first_read(self):
+        for req, reason in (
+            (DataRequirement('orderbook_l2', ('1m',)), 'DATASET_ADAPTER_UNAVAILABLE'),
+            (DataRequirement('candles', ('bad',)), 'TIMEFRAME_INVALID'),
+        ):
+            with self.subTest(req=req):
+                definition = StrategyDefinition('invalid-roster', '1', REQ + (req,), SumStrategy)
+                history = History([candle(0)])
+                with self.assertRaisesRegex(ValueError, reason):
+                    freeze_inputs(definition, history, 'BTCUSDT', 0, 0)
+                self.assertEqual(history.calls, 0)
+
+    def test_distinct_windows_retained(self):
+        class MultiHistory:
+            def __init__(self):
+                self.calls = []
+
+            def frozen_rows(self, symbol, dataset, tf, start, end):
+                self.calls.append((dataset, tf))
+                return [candle(0, timeframe=tf)]
+
+        definition = StrategyDefinition('distinct', '1', (
+            DataRequirement('candles', ('1m', '2m')),), SumStrategy)
+        history = MultiHistory()
+        _, payload = freeze_inputs(definition, history, 'BTCUSDT', 0, 0)
+        self.assertEqual(history.calls, [('candles', '1m'), ('candles', '2m')])
+        self.assertEqual([x['timeframe'] for x in payload], ['1m', '2m'])
+
+    def test_cancelled_owned_execution_refuses_before_adapter(self):
+        history, results = History([candle(0)]), Results()
+        with self.assertRaisesRegex(RuntimeError, 'CANCELLED'):
+            execute_owned(DEFINITION, history, 'BTCUSDT', 0, 0, results,
+                          closed_before_ms=60000, cancelled=lambda: True, **META)
+        self.assertEqual(history.calls, 0)
+        self.assertEqual(results.begun, [])
+        self.assertEqual(results.complete, {})
+
+    def test_cancel_after_adapter_before_row_walk(self):
+        class Unwalkable(list):
+            def __iter__(self):
+                raise AssertionError('cancelled adapter result must not be walked')
+
+        class CancelHistory:
+            calls = 0
+
+            def frozen_rows(self, *args):
+                self.calls += 1
+                return Unwalkable([candle(0)])
+
+        history, results = CancelHistory(), Results()
+        with self.assertRaisesRegex(RuntimeError, 'CANCELLED'):
+            execute_owned(DEFINITION, history, 'BTCUSDT', 0, 0, results,
+                          closed_before_ms=60000, cancelled=lambda: history.calls > 0, **META)
+        self.assertEqual(history.calls, 1)
+        self.assertEqual(results.begun, [])
+        self.assertEqual(results.complete, {})
+
+
 if __name__ == '__main__':
     unittest.main()

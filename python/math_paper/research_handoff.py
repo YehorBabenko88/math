@@ -210,7 +210,7 @@ _SUPPORTED = frozenset(('candles', 'mark_price', 'index_price', 'premium_index',
                         'funding', 'long_short_ratio', 'public_trades', 'public_trade_aggregates'))
 
 
-def freeze_inputs(definition, history, symbol, start_ms, end_ms):
+def freeze_inputs(definition, history, symbol, start_ms, end_ms, *, cancelled=lambda: False):
     """Freeze every declared dataset from adapter-supplied exact window rows.
 
     ``history.frozen_rows(symbol, dataset, timeframe, start_ms, end_ms)`` is the
@@ -221,7 +221,9 @@ def freeze_inputs(definition, history, symbol, start_ms, end_ms):
     """
     if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms <= end_ms <= 2**53-1:
         raise ValueError('BOUNDS_INVALID')
-    entries = {}
+    # Validate the complete descriptor roster before any adapter effect.
+    # Exact repeated windows share one read; no resource tariff is implied.
+    windows = {}
     for req in definition.requirements:
         dataset = getattr(req.dataset, 'value', req.dataset)
         if dataset not in _SUPPORTED:
@@ -233,35 +235,44 @@ def freeze_inputs(definition, history, symbol, start_ms, end_ms):
             if start_ms % step or end_ms % step:
                 raise ValueError('BOUNDS_UNALIGNED')
             expected = (end_ms - start_ms) // step + 1
-            supplied = history.frozen_rows(symbol, dataset, tf, start_ms, end_ms)
-            # Refuse the wrong cardinality before walking or copying the adapter
-            # sequence. This is a structural check, not a resource reservation.
-            try:
-                supplied_count = len(supplied)
-            except TypeError as exc:
-                raise ValueError('DATASET_INVALID') from exc
-            if supplied_count != expected:
-                raise ValueError('GAP')
-            if not all(isinstance(x, dict) for x in supplied):
-                raise ValueError('DATASET_INVALID')
-            rows = json.loads(canonical(list(supplied)))
-            times = [_row_time(x) for x in rows]
-            if (len(times) != expected or any(type(t) is not int or t != start_ms + i * step for i, t in enumerate(times))
-                    or any(not row_quality(dataset, x) for x in rows)):
-                raise ValueError('GAP')
-            if any(x.get('symbol', symbol) != symbol or x.get('timeframe', tf) != tf for x in rows):
-                raise ValueError('DATASET_IDENTITY_MISMATCH')
-            if dataset == 'candles':
-                objects = tuple(FrozenCandle(symbol, tf, x['open_time'] if 'open_time' in x else x['ts'],
-                                             x['open'], x['high'], x['low'], x['close'], x['volume'],
-                                             x.get('turnover')) for x in rows)
-            elif dataset in ('public_trades', 'public_trade_aggregates'):
-                objects = tuple(dict(x) for x in rows)
-            else:
-                objects = ()
-            entries[(dataset, tf)] = {'objects': objects, 'rows': rows, 'times': times}
+            windows.setdefault((dataset, tf), (step, expected))
+    entries = {}
+    for (dataset, tf), (step, expected) in windows.items():
+        if cancelled():
+            raise RuntimeError('CANCELLED')
+        supplied = history.frozen_rows(symbol, dataset, tf, start_ms, end_ms)
+        if cancelled():
+            raise RuntimeError('CANCELLED')
+        # Refuse the wrong cardinality before walking or copying the adapter
+        # sequence. This is a structural check, not a resource reservation.
+        try:
+            supplied_count = len(supplied)
+        except TypeError as exc:
+            raise ValueError('DATASET_INVALID') from exc
+        if supplied_count != expected:
+            raise ValueError('GAP')
+        if not all(isinstance(x, dict) for x in supplied):
+            raise ValueError('DATASET_INVALID')
+        rows = json.loads(canonical(list(supplied)))
+        times = [_row_time(x) for x in rows]
+        if (len(times) != expected or any(type(t) is not int or t != start_ms + i * step for i, t in enumerate(times))
+                or any(not row_quality(dataset, x) for x in rows)):
+            raise ValueError('GAP')
+        if any(x.get('symbol', symbol) != symbol or x.get('timeframe', tf) != tf for x in rows):
+            raise ValueError('DATASET_IDENTITY_MISMATCH')
+        if dataset == 'candles':
+            objects = tuple(FrozenCandle(symbol, tf, x['open_time'] if 'open_time' in x else x['ts'],
+                                         x['open'], x['high'], x['low'], x['close'], x['volume'],
+                                         x.get('turnover')) for x in rows)
+        elif dataset in ('public_trades', 'public_trade_aggregates'):
+            objects = tuple(dict(x) for x in rows)
+        else:
+            objects = ()
+        entries[(dataset, tf)] = {'objects': objects, 'rows': rows, 'times': times}
     if not entries:
         raise ValueError('DATASET_MISSING')
+    if cancelled():
+        raise RuntimeError('CANCELLED')
     return (FrozenDatasets(symbol, entries),
             [dict(dataset=k[0], timeframe=k[1], rows=v['rows']) for k, v in sorted(entries.items())])
 
@@ -288,7 +299,7 @@ def execute_owned(definition, history, symbol, start_ms, end_ms, result_store, *
         for timeframe in req.timeframes or ('1m',):
             if end_ms + step_ms(timeframe) > closed_before_ms:
                 raise ValueError('INPUT_WINDOW_NOT_CLOSED')
-    frozen, payload = freeze_inputs(definition, history, symbol, start_ms, end_ms)
+    frozen, payload = freeze_inputs(definition, history, symbol, start_ms, end_ms, cancelled=cancelled)
     timeframes = sorted({x['timeframe'] for x in payload})
     dataset = dict(source_identity=source_identity, market_type=market_type, symbol=symbol, timeframe=','.join(timeframes),
                    start_ms=start_ms, end_ms=end_ms, coverage='COMPLETE', missing_data=[],
