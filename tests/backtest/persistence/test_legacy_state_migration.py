@@ -437,7 +437,8 @@ def test_postgres_raw_copied_legacy_membership_is_repaired_on_rerun():
 @pytest.mark.parametrize("source_last,source_called,target_last,target_called,expected",
                          [(1000, True, 800, True, 1001),
                           (1000, True, 1500, True, 1501),
-                          (1000, False, 800, True, 1000)])
+                          (1000, False, 800, True, 1000),
+                          (1000, True, 1500, False, 1500)])
 def test_postgres_sequence_high_water_and_identity_replay(source_last,source_called,target_last,target_called,expected):
     psycopg = pytest.importorskip('psycopg')
     from psycopg.conninfo import make_conninfo
@@ -611,6 +612,68 @@ def test_postgres_sequence_fault_before_commit_exact_cut_retry(empty_source, tar
                 cur.execute('SELECT setval(%s::regclass,2000,false)', (target_seq,))
             store.con.rollback()
             assert admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone() == (2000, False)
+        finally:
+            store.close()
+    finally:
+        admin.execute(f'DROP SCHEMA {schema} CASCADE')
+        admin.close()
+
+
+@pytest.mark.skipif(not DSN, reason='MATH_BACKTEST_TEST_POSTGRES_DSN not set')
+@pytest.mark.parametrize('side', ['source', 'target'])
+@pytest.mark.parametrize('policy', ['cache', 'increment', 'cycle', 'exhausted'])
+def test_postgres_sequence_unsupported_policy_rolls_back_copy(side, policy):
+    """Refuse unsupported/exhausted sequences without committing copied rows."""
+    psycopg = pytest.importorskip('psycopg')
+    from psycopg.conninfo import make_conninfo
+    from math_backtest.persistence.postgres_state_store import PostgresStateStore
+    schema = 'mbt_policy_' + uuid.uuid4().hex[:12]
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f'CREATE SCHEMA {schema}')
+    try:
+        source = f'{schema}.strattester_learning_log'
+        target = f'{schema}.math_backtest_learning_log'
+        source_seq = source + '_sequence_seq'
+        target_seq = target + '_sequence_seq'
+        admin.execute(f'CREATE TABLE {source}(sequence BIGSERIAL PRIMARY KEY,'
+                      'event_id TEXT NOT NULL UNIQUE,decision_id TEXT NOT NULL,horizon TEXT NOT NULL,'
+                      'payload JSONB NOT NULL,payload_hash TEXT NOT NULL,created_at DOUBLE PRECISION NOT NULL,'
+                      'UNIQUE(decision_id,horizon))')
+        admin.execute(f"INSERT INTO {source} VALUES (7,'old','d','1h','{{}}'::jsonb,'h',1)")
+        admin.execute('SELECT setval(%s::regclass,7,true)', (source_seq,))
+        store = PostgresStateStore.connect(make_conninfo(DSN, options=f'-c search_path={schema}'))
+        try:
+            admin.execute('SELECT setval(%s::regclass,7,true)', (target_seq,))
+            selected = source_seq if side == 'source' else target_seq
+            table_name = 'strattester_learning_log' if side == 'source' else 'math_backtest_learning_log'
+            if policy == 'exhausted':
+                admin.execute(f'ALTER SEQUENCE {selected} MAXVALUE 7')
+                error = 'LEGACY_SEQUENCE_EXHAUSTED'
+            else:
+                clause = {'cache': 'CACHE 2', 'increment': 'INCREMENT BY 2',
+                          'cycle': 'CYCLE'}[policy]
+                admin.execute(f'ALTER SEQUENCE {selected} {clause}')
+                error = 'LEGACY_SEQUENCE_POLICY_UNSUPPORTED'
+
+            def snapshot():
+                return (admin.execute(f'SELECT * FROM {source} ORDER BY sequence').fetchall(),
+                        admin.execute(f'SELECT last_value,is_called FROM {source_seq}').fetchone(),
+                        admin.execute(f'SELECT * FROM {target} ORDER BY sequence').fetchall(),
+                        admin.execute(f'SELECT last_value,is_called FROM {target_seq}').fetchone())
+
+            original = snapshot()
+            assert len(original[0]) == 1 and original[2] == []
+            with pytest.raises(ValueError, match=f'^{error}: {table_name}$'):
+                store.migrate_legacy_state()
+            assert snapshot() == original
+            # Correct the unsupported metadata, then prove the same copy is retryable.
+            admin.execute(f'ALTER SEQUENCE {selected} INCREMENT BY 1 CACHE 1 NO CYCLE NO MAXVALUE')
+            receipt = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert receipt['copied'] == 1 and receipt['identity_complete'] is True
+            assert receipt['sequence_high_water']['next_value'] == 8
+            assert snapshot() == (original[0], original[1], original[0], original[3])
+            replay = by_table(store.migrate_legacy_state())['strattester_learning_log']
+            assert replay['copied'] == 0 and replay['sequence_high_water']['next_value'] == 8
         finally:
             store.close()
     finally:
