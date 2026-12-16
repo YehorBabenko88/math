@@ -40,14 +40,22 @@ jobs:
           python-version: '3.13'
       - name: Install locked CI dependencies and the candidate wheel
         id: wheel
+        shell: bash
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r scripts/math-python-ci-requirements.txt
           python -m build --wheel --no-isolation
-          python scripts/install-ci-wheel.py
+          python scripts/install-ci-wheel.py | tee math-wheel-install.log
+      - name: Verify installed scientific wheel against committed bytes
+        shell: bash
+        run: python scripts/verify-scientific-wheel.py . "$GITHUB_SHA" | tee math-scientific-wheel.json
+      - name: Prove installed scientific wheel verifier rejects tampered bytes
+        shell: bash
+        run: python scripts/check-scientific-wheel-inverse.py . "$GITHUB_SHA" | tee math-scientific-inverse.log
       - name: Run installed Math tests with PostgreSQL
         env:
           MATH_BACKTEST_TEST_POSTGRES_DSN: postgresql://math_test:math_test_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/math_universe_test
-        run: python -I -m pytest -ra --junitxml=math-pytest.xml
+        shell: bash
+        run: python -I -m pytest -ra --junitxml=math-pytest.xml | tee math-pytest.log
       - name: Run explicit installed CLI admission cases
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
@@ -56,7 +64,11 @@ jobs:
           math_python="$(python -I -c 'import sys; print(sys.executable)')"
           export MATH_R_EXPECTED_CLI_BLOB="$cli_blob"
           export MATH_T_E2E_MATH_PYTHON="$math_python"
-          python -I -m pytest -v -ra --junitxml=math-cli-admission.xml tests/backtest/installed_cli_admission_cases.py
+          python -I -m pytest -v -ra --junitxml=math-cli-admission.xml tests/backtest/installed_cli_admission_cases.py | tee math-cli-admission.log
+      - name: Audit wheel custody and raw test report counts
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/audit-python-ci-evidence.py "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:
@@ -64,6 +76,13 @@ jobs:
           path: |
             math-pytest.xml
             math-cli-admission.xml
+            math-pytest.log
+            math-cli-admission.log
+            math-wheel-install.log
+            math-scientific-wheel.json
+            math-scientific-inverse.log
+            math-ci-evidence.json
+            dist/math_sdk-*.whl
           if-no-files-found: error
 
   windows:
@@ -88,9 +107,16 @@ jobs:
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r scripts/math-python-ci-requirements.txt
           python -m build --wheel --no-isolation
-          python scripts/install-ci-wheel.py
+          python scripts/install-ci-wheel.py | tee math-wheel-install.log
+      - name: Verify installed scientific wheel against committed bytes
+        shell: bash
+        run: python scripts/verify-scientific-wheel.py . "$GITHUB_SHA" | tee math-scientific-wheel.json
+      - name: Prove installed scientific wheel verifier rejects tampered bytes
+        shell: bash
+        run: python scripts/check-scientific-wheel-inverse.py . "$GITHUB_SHA" | tee math-scientific-inverse.log
       - name: Run installed Math tests on Windows
-        run: python -I -m pytest -ra --junitxml=math-pytest.xml
+        shell: bash
+        run: python -I -m pytest -ra --junitxml=math-pytest.xml | tee math-pytest.log
       - name: Run explicit installed CLI admission cases
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
@@ -99,7 +125,11 @@ jobs:
           math_python="$(python -I -c 'import sys; print(sys.executable)')"
           export MATH_R_EXPECTED_CLI_BLOB="$cli_blob"
           export MATH_T_E2E_MATH_PYTHON="$math_python"
-          python -I -m pytest -v -ra --junitxml=math-cli-admission.xml tests/backtest/installed_cli_admission_cases.py
+          python -I -m pytest -v -ra --junitxml=math-cli-admission.xml tests/backtest/installed_cli_admission_cases.py | tee math-cli-admission.log
+      - name: Audit wheel custody and raw test report counts
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/audit-python-ci-evidence.py "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:
@@ -107,4 +137,11 @@ jobs:
           path: |
             math-pytest.xml
             math-cli-admission.xml
+            math-pytest.log
+            math-cli-admission.log
+            math-wheel-install.log
+            math-scientific-wheel.json
+            math-scientific-inverse.log
+            math-ci-evidence.json
+            dist/math_sdk-*.whl
           if-no-files-found: error
