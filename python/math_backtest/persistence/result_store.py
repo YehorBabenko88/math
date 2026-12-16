@@ -20,6 +20,19 @@ def _scientific_identity(identity, job_id, lease_token, node_generation):
     return json.dumps(identity,sort_keys=True,separators=(',',':'),allow_nan=False)
 
 
+def _validate_bound_metrics(value):
+    """Reject ambiguous non-finite/null metric values before staging bound results."""
+    if value is None or (type(value) is str and value.strip().casefold() in
+                         {'null', 'nan', 'infinity', '+infinity', '-infinity', 'inf', '+inf', '-inf'}):
+        raise ValueError('invalid bound metric value')
+    if type(value) is dict:
+        for item in value.values():
+            _validate_bound_metrics(item)
+    elif type(value) in (list, tuple):
+        for item in value:
+            _validate_bound_metrics(item)
+
+
 def _publication(row):
     return dict(zip(('run_id','symbol','strategy_id','strategy_version','created_at','metrics','job_id','lease_token','node_generation','scientific_identity'),
                     (*row[:5],json.loads(row[5]),*row[6:9],json.loads(row[9]))))
@@ -65,6 +78,8 @@ class ResultStore:
     def stage(self,stage_id,run_id,symbol,strategy_id,strategy_version,metrics,created_at=None,job_id=None,lease_token=0,node_generation=0,*,scientific_identity=None):
         created_at=time.time() if created_at is None else float(created_at)
         identity=_scientific_identity(scientific_identity,job_id,lease_token,node_generation)
+        if identity is not None:
+            _validate_bound_metrics(metrics)
         values=(run_id,symbol,strategy_id,strategy_version,created_at,json.dumps(metrics,sort_keys=True,allow_nan=identity is None),job_id,int(lease_token),int(node_generation),identity)
         with self.con:
             cursor=self.con.execute('''INSERT INTO staged_research_results
