@@ -34,7 +34,9 @@ class LearningEventLog:
     def append(self,outcome:ObservedOutcome,attribution:Mapping[str,float],*,regime:str,
                counterfactuals:Sequence[CounterfactualEstimate]=()):
         if not math.isfinite(outcome.utility):raise ValueError("non-finite utility")
-        attrs=tuple(sorted((str(k),float(v)) for k,v in attribution.items()))
+        if type(regime) is not str or any(type(k) is not str for k in attribution):
+            raise ValueError("invalid learning event identity")
+        attrs=tuple(sorted((k,float(v)) for k,v in attribution.items()))
         if any(not math.isfinite(v) for _,v in attrs):raise ValueError("non-finite attribution")
         key=(outcome.decision_id,outcome.horizon)
         existing=self._events.get(key)
@@ -74,8 +76,12 @@ class LearningEventLog:
                       for x in raw.get("counterfactuals",[]))
             outcome=ObservedOutcome(str(raw["decision_id"]),str(raw["horizon"]),
                                     float(raw["utility"]),int(raw["timestamp_ms"]))
-            attrs={str(k):float(v) for k,v in raw.get("attribution",[])}
-            event,new=log.append(outcome,attrs,regime=str(raw["regime"]),counterfactuals=cfs)
+            attrs={}
+            for k,v in raw.get("attribution",[]):
+                if type(k) is not str or k in attrs:
+                    raise ValueError("invalid or duplicate learning attribution key")
+                attrs[k]=float(v)
+            event,new=log.append(outcome,attrs,regime=raw["regime"],counterfactuals=cfs)
             if event.event_id!=str(raw["event_id"]):raise ValueError("learning event id mismatch")
             # Preserve durable sequence numbers; gaps are allowed for DB sequences.
             log._events[(event.decision_id,event.horizon)]=LearningEvent(

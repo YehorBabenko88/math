@@ -6,6 +6,8 @@ homeostatic execution gates. Every decision is explainable and fail-closed.
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence,Mapping
+import copy
+import math
 from .scientific_graph import ScientificArtifact
 from .neuro_controller import NeuroDecisionController,signals_from_artifacts,BrainDecision
 from .homeostasis import HomeostaticSupervisor,HomeostaticDecision
@@ -148,6 +150,34 @@ class ScientificOrganismController:
         event_key=f"{outcome.decision_id}:{outcome.horizon}"
         if event_key in self.applied_learning_events:
             return {}
+        # Validate all inputs and derived scores on detached state before the
+        # durable claim or any mutation of the live organism.
+        if type(regime) is not str or any(type(k) is not str for k in channel_attribution):
+            raise ValueError("invalid learning identity")
+        attrs={}
+        for key,value in channel_attribution.items():
+            try:
+                a=float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("invalid attribution") from exc
+            if not math.isfinite(a):
+                raise ValueError("non-finite attribution")
+            attrs[key]=a
+        counterfactuals=tuple(counterfactuals)
+        staged=copy.deepcopy(self.decision_memory)
+        staged.observe(outcome)
+        for cf in counterfactuals:
+            staged.estimate(cf)
+        signal=staged.learning_signal(outcome.decision_id,outcome.horizon)
+        memory=copy.deepcopy(self.timescale_memory)
+        for key,a in attrs.items():
+            raw=signal.realized_utility*a
+            if not math.isfinite(raw):
+                raise ValueError("non-finite learning score")
+            self.credit_assigner.preview(key,signal,a)
+            memory.add(key,raw,regime)
+            memory.consolidation_candidate(key,regime)
+        channel_attribution=attrs
         durable_id=event_id or event_key
         if learning_store is not None and not learning_store.claim_learning_event(
                 durable_id,outcome.decision_id,outcome.horizon,
