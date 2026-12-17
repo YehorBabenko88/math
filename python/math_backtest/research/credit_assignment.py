@@ -36,6 +36,28 @@ def _represented(value):
         raise CreditNumericRefusal("credit statistic underflow")
     return v
 
+def _product(a,b):
+    value=_finite(a*b)
+    if a and b and not value:
+        raise CreditNumericRefusal("credit score underflow")
+    return value
+
+
+def _moments(xs):
+    # Binary64 denominators are powers of two. Align once, then accumulate
+    # exact integer moments; avoid one Fraction normalization per deviation.
+    ratios=[_finite(x).as_integer_ratio() for x in xs]
+    shift=max(d.bit_length()-1 for _,d in ratios)
+    total=0; squares=0
+    for a,d in ratios:
+        k=a << (shift-(d.bit_length()-1))
+        total+=k; squares+=k*k
+    n=len(ratios); scale=1 << shift
+    mean=Fraction(total,n*scale)
+    se2=Fraction(n*squares-total*total,n*n*(n-1)*scale*scale) if n>1 else None
+    return mean,se2
+
+
 class CreditAssigner:
     def __init__(self,*,min_samples=8,z=1.96,max_modulation=.15):
         self.min_samples=int(min_samples);self.z=float(z)
@@ -45,9 +67,10 @@ class CreditAssigner:
     @staticmethod
     def score(signal:LearningSignal,attribution:float=1.0):
         a=_finite(attribution)
-        score=_finite(_finite(signal.realized_utility)*a)
+        score=_product(_finite(signal.realized_utility),a)
         if signal.regret is not None:
-            score=_finite(score-_finite(_finite(signal.regret)*_finite(signal.counterfactual_confidence)*.25*abs(a)))
+            discount=_product(_product(_product(_finite(signal.regret),_finite(signal.counterfactual_confidence)),.25),abs(a))
+            score=_finite(score-discount)
         return score
 
     def preview(self,channel_id:str,signal:LearningSignal,attribution:float=1.0):
@@ -73,12 +96,10 @@ class CreditAssigner:
             raise CreditNumericRefusal("negative credit policy")
         # Exact represented-input accumulation avoids square underflow and
         # intermediate overflow. Only the public report is rounded to binary64.
-        values=[Fraction.from_float(_finite(x)) for x in xs]
-        mean_exact=sum(values,Fraction())/n
+        mean_exact,se2=_moments(xs)
         mean=_represented(mean_exact)
         if n<2:
             return CreditReport(channel_id,n,mean,float("inf"),float("inf"),"INSUFFICIENT",0)
-        se2=sum(((x-mean_exact)**2 for x in values),Fraction())/(n*(n-1))
         margin2=Fraction.from_float(z)**2*se2
         with localcontext() as ctx:
             ctx.prec=80

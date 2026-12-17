@@ -4,6 +4,7 @@ import hashlib,json,math,copy,os,tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from .homeostasis import ChannelLifecycle
+from .credit_assignment import CreditAssigner,CreditNumericRefusal
 from .decision_memory import DecisionTrace,ObservedOutcome,CounterfactualEstimate
 from .structural_memory import StructuralObservation
 
@@ -247,6 +248,15 @@ def _validate_payload(payload):
             try:valid=type(x) in (int,float) and math.isfinite(x)
             except OverflowError:valid=False
             if not valid:raise ValueError("non-finite adaptive memory")
+    # Historical rows must be usable by the same kernel that admits new rows.
+    # Validate before save publication or replacement of any destination state.
+    policy=payload["credit_policy"]
+    credit=CreditAssigner(min_samples=policy["min_samples"],z=policy["z"],
+                          max_modulation=policy["max_modulation"])
+    for key,values in scores.items():
+        try:credit._assess(key,values)
+        except CreditNumericRefusal as exc:
+            raise CheckpointRefusal("CREDIT_NUMERIC_DOMAIN") from exc
     return True
 
 def load_checkpoint(org,path:Path):
