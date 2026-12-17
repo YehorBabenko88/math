@@ -7,7 +7,7 @@ from .homeostasis import ChannelLifecycle
 from .decision_memory import DecisionTrace,ObservedOutcome,CounterfactualEstimate
 from .structural_memory import StructuralObservation
 
-SCHEMA_VERSION=5
+SCHEMA_VERSION=6
 
 def _canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True)
 
@@ -38,6 +38,7 @@ def export_state(org):
         "edges":[[a,b,n] for (a,b),n in sorted(org.structural_state_graph._edges.items())],
         "last":org.structural_state_graph._last,"last_sequence":org.structural_state_graph._last_sequence,
         "outcome_ids":sorted(org.structural_state_graph._outcome_ids)},
+      "timescale_memory_policy":_memory_policy(org.timescale_memory),
       "learning":{"applied_events":sorted(org.applied_learning_events),
                   "last_applied_sequence":int(org.last_applied_learning_sequence),
                   "credit_scores":{str(k):list(v) for k,v in sorted(org.credit_assigner._scores.items(),key=lambda x:str(x[0]))},
@@ -48,7 +49,7 @@ def export_state(org):
 
 def save_checkpoint(org,path:Path):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    payload=export_state(org);_validate_graph(payload["structural_graph"]);_validate_policy(payload["structural_graph_policy"]);raw=_canonical(payload)
+    payload=export_state(org);_validate_payload(payload);_validate_live_memory(org.timescale_memory);raw=_canonical(payload)
     envelope={"payload":payload,"sha256":hashlib.sha256(raw.encode()).hexdigest()}
     raw_envelope=_canonical(envelope)
     tmp=None
@@ -128,6 +129,57 @@ def _validate_policy(policy):
         raise CheckpointRefusal("INVALID_GRAPH_POLICY")
 
 
+def _memory_policy(memory):
+    return {"algorithm":"multi-timescale-memory.v1",
+            "windows":list(memory.windows),"decays":list(memory.decays)}
+
+
+def _validate_memory_policy(policy):
+    if (type(policy) is not dict or set(policy)!={"algorithm","windows","decays"}
+            or policy["algorithm"]!="multi-timescale-memory.v1"):
+        raise CheckpointRefusal("INVALID_MEMORY_POLICY")
+    w=policy["windows"];d=policy["decays"]
+    if (type(w) is not list or len(w)!=3 or any(type(x) is not int or x<1 for x in w)
+            or type(d) is not list or len(d)!=3
+            or any(type(x) is not float or not math.isfinite(x) or not 0<=x<1 for x in d)):
+        raise CheckpointRefusal("INVALID_MEMORY_POLICY")
+
+
+def _validate_live_memory(memory):
+    policy=_memory_policy(memory);_validate_memory_policy(policy)
+    for mapping,capacity in zip((memory._short,memory._regime,memory._long),policy["windows"]):
+        if mapping.default_factory is None or mapping.default_factory().maxlen!=capacity:
+            raise CheckpointRefusal("MEMORY_CAPACITY_MISMATCH")
+        if any(v.maxlen!=capacity for v in mapping.values()):
+            raise CheckpointRefusal("MEMORY_CAPACITY_MISMATCH")
+
+
+def _validate_memory_rows(learning,policy):
+    def values(xs,cap):
+        if type(xs) is not list or len(xs)>cap:
+            raise CheckpointRefusal("MEMORY_CAPACITY_MISMATCH")
+        for x in xs:
+            try:valid=type(x) in (int,float) and math.isfinite(x)
+            except OverflowError:valid=False
+            if not valid:raise ValueError("non-finite adaptive memory")
+    short,regime,long=policy["windows"]
+    for section,cap in (("short_memory",short),("long_memory",long)):
+        rows=learning.get(section)
+        if type(rows) is not dict:raise CheckpointRefusal("INVALID_MEMORY_ROWS")
+        for k,v in rows.items():
+            if type(k) is not str:raise CheckpointRefusal("INVALID_MEMORY_ROWS")
+            values(v,cap)
+    rows=learning.get("regime_memory")
+    if type(rows) is not list:raise CheckpointRefusal("INVALID_MEMORY_ROWS")
+    seen=set()
+    for row in rows:
+        if type(row) is not list or len(row)!=3:raise CheckpointRefusal("INVALID_MEMORY_ROWS")
+        k,r,v=row
+        if type(k) is not str or type(r) is not str or (k,r) in seen:
+            raise CheckpointRefusal("INVALID_MEMORY_ROWS")
+        seen.add((k,r));values(v,regime)
+
+
 def _unique_object(pairs):
     result={}
     for key,value in pairs:
@@ -138,9 +190,12 @@ def _unique_object(pairs):
 def _validate_payload(payload):
     version=payload.get("schema_version")
     if type(version) is int and version==4:raise CheckpointRefusal("LEGACY_GRAPH_POLICY_UNBOUND")
+    if type(version) is int and version==5:raise CheckpointRefusal("LEGACY_MEMORY_POLICY_UNBOUND")
     if type(version) is not int or version!=SCHEMA_VERSION:raise ValueError("unsupported brain checkpoint schema")
     _validate_graph(payload.get("structural_graph"))
     _validate_policy(payload.get("structural_graph_policy"))
+    _validate_memory_policy(payload.get("timescale_memory_policy"))
+    _validate_memory_rows(payload.get("learning",{}),payload["timescale_memory_policy"])
     brain=payload.get("brain",{});potential=float(brain["potential"])
     if not math.isfinite(potential):raise ValueError("non-finite brain potential")
     for v in brain.get("channels",{}).values():
@@ -168,14 +223,21 @@ def load_checkpoint(org,path:Path):
     actual=hashlib.sha256(_canonical(payload).encode()).hexdigest()
     if actual!=expected:raise ValueError("brain checkpoint checksum mismatch")
     _validate_payload(payload)
-    if payload["structural_graph_policy"]!=_graph_policy(org.structural_state_graph):
+    destination_graph_policy=_graph_policy(org.structural_state_graph)
+    _validate_policy(destination_graph_policy)
+    if payload["structural_graph_policy"]!=destination_graph_policy:
         raise CheckpointRefusal("GRAPH_POLICY_MISMATCH")
+    _validate_live_memory(org.timescale_memory)
+    if payload["timescale_memory_policy"]!=_memory_policy(org.timescale_memory):
+        raise CheckpointRefusal("MEMORY_POLICY_MISMATCH")
     # Apply to a deep copy first: malformed nested provenance can never leave
     # the live organism half-restored.
     target=copy.deepcopy(org)
     channels=payload.get("brain",{}).get("channels",{})
     org=target
     org.brain.potential=float(payload["brain"]["potential"])
+    org.brain.channels.clear()
+    org.homeostasis.health.clear()
     for key,v in channels.items():
         ch=org.brain._channel(key);ch.conductance=float(v["conductance"])
         ch.adaptation=float(v["adaptation"]);ch.last_drive=float(v["last_drive"])
