@@ -76,3 +76,77 @@ def _full_history_digest(symbol: str, timeframe: str, timestamps: tuple[int, ...
     for chunk in encoder.iterencode(payload):
         digest.update(chunk.encode("ascii"))
     return digest.hexdigest()
+
+
+# Existing C three-dimensional pair upper quote (history_metric_core
+# ffe9ebb0). This is aggregation of its logical costs, not a new tariff.
+_PAIR_UPPER = (1146880, 48, 48, 114688, 8)
+
+
+def _pair_matrix(points: tuple[tuple[float, float, float], ...], *, budget,
+                 matrix_quote: tuple[int, int, int, int, int],
+                 threshold: float | None = None) -> list[list[float | bool]]:
+    """Private candidate for the existing owner's already-open P4 phase.
+
+    Return a dense Euclidean matrix, or inclusive rounded-distance contacts.
+    Caller must authenticate and admit the complete source/plan BEFORE this
+    stage, and supply its approved nonprimitive quote (validation, enumeration,
+    allocation, retention, output). No caller request may supply that quote.
+    It is not authenticated here. Never use as a public admission boundary.
+    Historical export/encoding limits are separate from operational allowance.
+    Retain the charged live custody on success; owner reconciles serialization
+    and cleanup. No partial result on failure; no refund of cumulative spend.
+    """
+    from history_metric_core import checked_distance
+    from math_resource_budget import BudgetCounter, BudgetExceeded, MAX
+
+    if type(budget) is not BudgetCounter:
+        raise ValueError("SHARED_BUDGET_REQUIRED")
+    if budget.phase_usage()['phase'] != 4:
+        raise ValueError("PAIR_MATRIX_P4_REQUIRED")
+    if type(points) is not tuple:
+        raise ValueError("IMMUTABLE_NORMALIZED_POINTS_REQUIRED")
+    if threshold is not None and (type(threshold) is not float or
+                                 not isfinite(threshold) or threshold <= 0):
+        raise ValueError("threshold must be positive and finite")
+    if (type(matrix_quote) is not tuple or len(matrix_quote) != 5 or
+            any(type(v) is not int or not 0 <= v <= MAX for v in matrix_quote)):
+        raise ValueError("OWNER_MATRIX_QUOTE_REQUIRED")
+    n = len(points)
+    # Necessary raw dense payload floor, not Python/JSON allocation or wire cost.
+    payload = n * n * (8 if threshold is None else 1)
+    ops, read, write, live, output = matrix_quote
+    if min(write, live, output) < payload:
+        raise ValueError("OWNER_MATRIX_QUOTE_UNDER_DENSE_PAYLOAD")
+    pairs = n * (n - 1) // 2
+    po, pr, pw, pl, pu = _PAIR_UPPER
+    total = (ops + pairs * po, read + pairs * pr, write + pairs * pw,
+             live + (pl if pairs else 0), output + pairs * pu)
+    if any(v > MAX for v in total):
+        raise BudgetExceeded("PAIR_MATRIX_QUOTE_OVERFLOW")
+    # Check every axis and roster before coordinate traversal or matrix allocation.
+    budget.preflight(ops=total[0], read_bytes=total[1], write_bytes=total[2],
+                     live_bytes=total[3], output_bytes=total[4],
+                     kinds=('comparison', 'coordinate', 'other'))
+    # Debit owner overhead once; C separately debits each actual primitive.
+    budget.charge('other', ops=ops, read_bytes=read, write_bytes=write)
+    budget.reserve_memory(live)
+    result = None
+    try:
+        budget.charge_output(output)
+        for p in points:  # Includes empty/singleton/diagonal validation.
+            if (type(p) is not tuple or len(p) != 3 or
+                    any(type(v) is not float or not isfinite(v) for v in p)):
+                raise ValueError("points must be finite 3D coordinates")
+        diagonal = 0.0 if threshold is None else False
+        result = [[diagonal] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = checked_distance(points[i], points[j], budget=budget)
+                value = d if threshold is None else d <= threshold
+                result[i][j] = result[j][i] = value
+        return result
+    except BaseException:
+        result = None
+        budget.release_memory(live)
+        raise
