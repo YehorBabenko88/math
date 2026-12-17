@@ -46,25 +46,43 @@ class MultiTimescaleMemory:
             v=MultiTimescaleMemory._finite(decay*v+(1-decay)*MultiTimescaleMemory._finite(x))
         return v
 
+    @staticmethod
+    def _identity(channel_id,regime):
+        if type(channel_id) is not str or type(regime) is not str:
+            raise ValueError("invalid adaptive memory identity")
+
+    @staticmethod
+    def _threshold(value):
+        if type(value) not in (int,float):raise ValueError("invalid memory threshold")
+        v=MultiTimescaleMemory._finite(value)
+        if v<0:raise ValueError("invalid memory threshold")
+        return v
+
     def add(self,channel_id:str,score:float,regime:str):
+        self._identity(channel_id,regime)
         value=self._finite(score)
         self._short[channel_id].append(value)
         self._regime[(channel_id,regime)].append(value)
         self._long[channel_id].append(value)
 
     def state(self,channel_id:str,regime:str):
+        self._identity(channel_id,regime)
         s=self._short.get(channel_id,());r=self._regime.get((channel_id,regime),());l=self._long.get(channel_id,())
         return MemoryState(self._ewma(s,self.decays[0]),self._ewma(r,self.decays[1]),
                            self._ewma(l,self.decays[2]),len(s),len(r),len(l))
 
     def reactive_modifier(self,channel_id:str,regime:str,cap=.20):
         """Short/regime memory may modulate current sensitivity, never consolidate it."""
+        cap=self._threshold(cap)
         x=self.state(channel_id,regime)
         raw=self._finite(.6*x.short_signal+.4*x.regime_signal)
         return max(-cap,min(cap,raw))
 
     def consolidation_candidate(self,channel_id:str,regime:str,min_long_samples=16,
                                 agreement_tolerance=.35):
+        agreement_tolerance=self._threshold(agreement_tolerance)
+        if type(min_long_samples) is not int or min_long_samples<0:
+            raise ValueError("invalid memory sample threshold")
         x=self.state(channel_id,regime)
         if x.long_samples<min_long_samples:return None
         # Long-term learning is blocked when regime and lifetime memories disagree strongly.

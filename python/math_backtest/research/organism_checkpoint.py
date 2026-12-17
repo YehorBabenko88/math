@@ -7,11 +7,12 @@ from .homeostasis import ChannelLifecycle
 from .decision_memory import DecisionTrace,ObservedOutcome,CounterfactualEstimate
 from .structural_memory import StructuralObservation
 
-SCHEMA_VERSION=6
+SCHEMA_VERSION=7
 
 def _canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True)
 
 def export_state(org):
+    _validate_live_keys(org)
     return {
       "schema_version":SCHEMA_VERSION,
       "brain":{"potential":org.brain.potential,
@@ -39,6 +40,7 @@ def export_state(org):
         "last":org.structural_state_graph._last,"last_sequence":org.structural_state_graph._last_sequence,
         "outcome_ids":sorted(org.structural_state_graph._outcome_ids)},
       "timescale_memory_policy":_memory_policy(org.timescale_memory),
+      "credit_policy":_credit_policy(org.credit_assigner),
       "learning":{"applied_events":sorted(org.applied_learning_events),
                   "last_applied_sequence":int(org.last_applied_learning_sequence),
                   "credit_scores":{str(k):list(v) for k,v in sorted(org.credit_assigner._scores.items(),key=lambda x:str(x[0]))},
@@ -134,6 +136,31 @@ def _memory_policy(memory):
             "windows":list(memory.windows),"decays":list(memory.decays)}
 
 
+def _credit_policy(credit):
+    return {"algorithm":"credit-assignment.v1","min_samples":credit.min_samples,
+            "z":credit.z,"max_modulation":credit.max_modulation}
+
+
+def _validate_credit_policy(policy):
+    if (type(policy) is not dict or set(policy)!={"algorithm","min_samples","z","max_modulation"}
+            or policy["algorithm"]!="credit-assignment.v1"):
+        raise CheckpointRefusal("INVALID_CREDIT_POLICY")
+    n=policy["min_samples"];z=policy["z"];m=policy["max_modulation"]
+    if (type(n) is not int or n<1 or type(z) is not float or not math.isfinite(z) or z<0
+            or type(m) is not float or not math.isfinite(m) or m<0):
+        raise CheckpointRefusal("INVALID_CREDIT_POLICY")
+
+
+def _validate_live_keys(org):
+    memory=org.timescale_memory
+    for mapping in (memory._short,memory._long,org.credit_assigner._scores):
+        if any(type(k) is not str for k in mapping):
+            raise CheckpointRefusal("INVALID_MEMORY_IDENTITY")
+    if any(type(k) is not tuple or len(k)!=2 or any(type(v) is not str for v in k)
+           for k in memory._regime):
+        raise CheckpointRefusal("INVALID_MEMORY_IDENTITY")
+
+
 def _validate_memory_policy(policy):
     if (type(policy) is not dict or set(policy)!={"algorithm","windows","decays"}
             or policy["algorithm"]!="multi-timescale-memory.v1"):
@@ -191,10 +218,12 @@ def _validate_payload(payload):
     version=payload.get("schema_version")
     if type(version) is int and version==4:raise CheckpointRefusal("LEGACY_GRAPH_POLICY_UNBOUND")
     if type(version) is int and version==5:raise CheckpointRefusal("LEGACY_MEMORY_POLICY_UNBOUND")
+    if type(version) is int and version==6:raise CheckpointRefusal("LEGACY_CREDIT_POLICY_UNBOUND")
     if type(version) is not int or version!=SCHEMA_VERSION:raise ValueError("unsupported brain checkpoint schema")
     _validate_graph(payload.get("structural_graph"))
     _validate_policy(payload.get("structural_graph_policy"))
     _validate_memory_policy(payload.get("timescale_memory_policy"))
+    _validate_credit_policy(payload.get("credit_policy"))
     _validate_memory_rows(payload.get("learning",{}),payload["timescale_memory_policy"])
     brain=payload.get("brain",{});potential=float(brain["potential"])
     if not math.isfinite(potential):raise ValueError("non-finite brain potential")
@@ -210,9 +239,14 @@ def _validate_payload(payload):
         if not math.isfinite(float(v["anomaly_score"])):raise ValueError("non-finite anomaly score")
     learning=payload.get("learning",{})
     if int(learning.get("last_applied_sequence",0))<0:raise ValueError("negative learning boundary")
-    for section in ("credit_scores","short_memory","long_memory"):
-        for values in learning.get(section,{}).values():
-            if any(not math.isfinite(float(x)) for x in values):raise ValueError("non-finite adaptive memory")
+    scores=learning.get("credit_scores")
+    if type(scores) is not dict:raise CheckpointRefusal("INVALID_CREDIT_ROWS")
+    for key,values in scores.items():
+        if type(key) is not str or type(values) is not list:raise CheckpointRefusal("INVALID_CREDIT_ROWS")
+        for x in values:
+            try:valid=type(x) in (int,float) and math.isfinite(x)
+            except OverflowError:valid=False
+            if not valid:raise ValueError("non-finite adaptive memory")
     return True
 
 def load_checkpoint(org,path:Path):
@@ -230,6 +264,10 @@ def load_checkpoint(org,path:Path):
     _validate_live_memory(org.timescale_memory)
     if payload["timescale_memory_policy"]!=_memory_policy(org.timescale_memory):
         raise CheckpointRefusal("MEMORY_POLICY_MISMATCH")
+    destination_credit_policy=_credit_policy(org.credit_assigner)
+    _validate_credit_policy(destination_credit_policy)
+    if payload["credit_policy"]!=destination_credit_policy:
+        raise CheckpointRefusal("CREDIT_POLICY_MISMATCH")
     # Apply to a deep copy first: malformed nested provenance can never leave
     # the live organism half-restored.
     target=copy.deepcopy(org)
