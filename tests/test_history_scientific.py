@@ -174,7 +174,10 @@ class JointContract(unittest.TestCase):
                 with patch.object(sys, "stdin", inp), patch.object(sys, "stdout", out), \
                      patch.object(sys, "stderr", err), patch.object(sys, "argv", ["worker", sys.executable]), \
                      patch.dict(os.environ, {"NODE_OPTIONS": "private-preload", "NODE_PATH": "private-path"}), \
+                     patch.object(worker, "_runner", return_value=pathlib.Path(__file__)), \
                      patch.object(worker.subprocess, "run") as child:
+                    # Error mapping is under test, not bundle discovery: source and
+                    # installed layouts must reach the mocked child identically.
                     if isinstance(effect, Exception):
                         child.side_effect = effect
                     else:
