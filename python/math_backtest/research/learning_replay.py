@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 from .decision_memory import ObservedOutcome
-from .learning_event_log import LearningEvent
+from .learning_event_log import LearningEvent,validated_attribution_pairs
 
 @dataclass(frozen=True)
 class ReplayReport:
@@ -19,10 +19,12 @@ class LearningReplayEngine:
         # Preflight the complete batch before the first adaptive mutation.
         future=[e for e in ordered if e.sequence>start]
         seen=start
+        validated={}
         for e in future:
             if e.sequence<=seen:raise ValueError("non-monotonic learning sequence")
             if e.decision_id not in org.decision_memory.traces:
                 raise ValueError(f"missing decision trace for replay: {e.decision_id}")
+            validated[e.sequence]=dict(validated_attribution_pairs(e.attribution,e.regime))
             seen=e.sequence
         seen=start
         for e in ordered:
@@ -32,7 +34,7 @@ class LearningReplayEngine:
             if e.decision_id not in org.decision_memory.traces:
                 raise ValueError(f"missing decision trace for replay: {e.decision_id}")
             outcome=ObservedOutcome(e.decision_id,e.horizon,e.utility,e.timestamp_ms)
-            org.learn_decision(outcome,dict(e.attribution),regime=e.regime,
+            org.learn_decision(outcome,validated[e.sequence],regime=e.regime,
                                counterfactuals=e.counterfactuals)
             org.last_applied_learning_sequence=e.sequence
             seen=e.sequence;applied+=1

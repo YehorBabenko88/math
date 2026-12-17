@@ -25,6 +25,22 @@ def learning_event_id(outcome:ObservedOutcome)->str:
     raw=f"{outcome.decision_id}\0{outcome.horizon}".encode()
     return hashlib.sha256(raw).hexdigest()
 
+def validated_attribution_pairs(pairs,regime):
+    """Reject key erasure before conversion to a mapping on every ingress."""
+    if type(regime) is not str:
+        raise ValueError("invalid learning event regime")
+    seen=set();attrs=[]
+    for key,value in pairs:
+        if type(key) is not str or key in seen:
+            raise ValueError("invalid or duplicate learning attribution key")
+        try:v=float(value)
+        except (TypeError,ValueError,OverflowError) as exc:
+            raise ValueError("invalid learning attribution") from exc
+        if not math.isfinite(v):raise ValueError("non-finite attribution")
+        seen.add(key);attrs.append((key,v))
+    return tuple(attrs)
+
+
 class LearningEventLog:
     SCHEMA_VERSION=1
     def __init__(self):
@@ -34,10 +50,7 @@ class LearningEventLog:
     def append(self,outcome:ObservedOutcome,attribution:Mapping[str,float],*,regime:str,
                counterfactuals:Sequence[CounterfactualEstimate]=()):
         if not math.isfinite(outcome.utility):raise ValueError("non-finite utility")
-        if type(regime) is not str or any(type(k) is not str for k in attribution):
-            raise ValueError("invalid learning event identity")
-        attrs=tuple(sorted((k,float(v)) for k,v in attribution.items()))
-        if any(not math.isfinite(v) for _,v in attrs):raise ValueError("non-finite attribution")
+        attrs=tuple(sorted(validated_attribution_pairs(attribution.items(),regime)))
         key=(outcome.decision_id,outcome.horizon)
         existing=self._events.get(key)
         candidate=(float(outcome.utility),int(outcome.timestamp_ms),str(regime),attrs,tuple(counterfactuals))
@@ -76,11 +89,7 @@ class LearningEventLog:
                       for x in raw.get("counterfactuals",[]))
             outcome=ObservedOutcome(str(raw["decision_id"]),str(raw["horizon"]),
                                     float(raw["utility"]),int(raw["timestamp_ms"]))
-            attrs={}
-            for k,v in raw.get("attribution",[]):
-                if type(k) is not str or k in attrs:
-                    raise ValueError("invalid or duplicate learning attribution key")
-                attrs[k]=float(v)
+            attrs=dict(validated_attribution_pairs(raw.get("attribution",[]),raw["regime"]))
             event,new=log.append(outcome,attrs,regime=raw["regime"],counterfactuals=cfs)
             if event.event_id!=str(raw["event_id"]):raise ValueError("learning event id mismatch")
             # Preserve durable sequence numbers; gaps are allowed for DB sequences.
