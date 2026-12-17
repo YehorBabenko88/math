@@ -148,8 +148,11 @@ class JointContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             missing = pathlib.Path(directory) / "missing-preload.cjs"
             actual = measured("preload_negative", env={**os.environ, "NODE_OPTIONS": f'--require "{missing}"'})
+            path_control = measured("node_path_negative", env={**os.environ, "NODE_PATH": str(missing.parent)})
         self.assertEqual(actual.returncode, 0, actual.stderr.decode())
         self.assertEqual(actual.stdout, baseline.stdout)
+        self.assertEqual(path_control.returncode, 0, path_control.stderr.decode())
+        self.assertEqual(path_control.stdout, baseline.stdout)
 
     def test_joint_timeout_is_typed_and_does_not_leak_child_output(self):
         import history_scientific_worker as worker
@@ -184,6 +187,67 @@ class JointContract(unittest.TestCase):
                 self.assertEqual(child.call_args.kwargs["timeout"], 8)
                 self.assertFalse({"NODE_OPTIONS", "NODE_PATH"} &
                                  {key.upper() for key in child.call_args.kwargs["env"]})
+
+    @unittest.skipUnless(sys.flags.isolated, "requires installed python -I")
+    def test_native_joint_timeout_reaps_node_and_keeps_malformed_distinct(self):
+        import history_scientific_worker as worker
+        from test_market_compute_operation_route_fence import require_installed_provenance
+
+        require_installed_provenance()
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+        clean = {k: v for k, v in os.environ.items()
+                 if k.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
+        version = subprocess.run([node, "--version"], env=clean, capture_output=True,
+                                 timeout=8, check=True).stdout.decode().strip()
+        print(f"JOINT_NATIVE platform={sys.platform} node={version}", flush=True)
+
+        # Deliberately substitute ONLY a controlled synthetic runner after verifying
+        # installed provenance. The actual Node executable, subprocess deadline,
+        # worker request validation and stdio refusal path are exercised.
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            runner = directory / "hang.mjs"
+            marker = directory / "started.txt"
+            runner.write_text(
+                'import {writeFileSync} from "node:fs";\n'
+                'if (process.env.NODE_OPTIONS || process.env.NODE_PATH) process.exit(91);\n'
+                'writeFileSync(new URL("started.txt", import.meta.url), String(process.pid));\n'
+                'process.stdout.write("private partial stdout");\n'
+                'process.stderr.write("private partial stderr");\n'
+                'setInterval(() => {}, 1000);\n', encoding="utf-8")
+            children = []
+            real_popen = subprocess.Popen
+
+            def record(*args, **kwargs):
+                child = real_popen(*args, **kwargs)
+                children.append(child)
+                return child
+
+            def invoke(q):
+                inp = SimpleNamespace(buffer=io.BytesIO(json.dumps(q).encode()))
+                out = SimpleNamespace(buffer=io.BytesIO())
+                err = io.StringIO()
+                start = time.perf_counter()
+                with patch.object(sys, "stdin", inp), patch.object(sys, "stdout", out), \
+                     patch.object(sys, "stderr", err), patch.object(sys, "argv", ["worker", node]), \
+                     patch.object(worker, "_runner", return_value=runner), \
+                     patch.dict(os.environ, {"NODE_OPTIONS": '--require missing-preload.cjs',
+                                             "NODE_PATH": str(directory)}), \
+                     patch.object(subprocess, "Popen", side_effect=record):
+                    code = worker.main()
+                return code, out.buffer.getvalue(), err.getvalue(), time.perf_counter() - start
+
+            timeout = invoke(joint_request())
+            print(f"JOINT_NATIVE case=forced_timeout elapsed_s={timeout[3]:.6f} rc={timeout[0]} stdout_bytes={len(timeout[1])}", flush=True)
+            self.assertEqual(len(children), 1)
+            self.assertEqual(int(marker.read_text(encoding="utf-8")), children[0].pid)
+            self.assertIsNotNone(children[0].poll(), "Node child must have terminated")
+            self.assertEqual(timeout[:3], (2, b"", "JOINT_SCIENTIFIC_TIMEOUT\n"))
+            malformed = invoke({})
+            print(f"JOINT_NATIVE case=malformed elapsed_s={malformed[3]:.6f} rc={malformed[0]} stdout_bytes={len(malformed[1])}", flush=True)
+            self.assertEqual(malformed[:3], (1, b"", "JOINT_REQUEST_REJECTED\n"))
+            self.assertEqual(len(children), 1, "invalid request must not spawn Node")
 
     def test_injected_source_stale_incomplete_future_train_and_model_reject(self):
         changes = [lambda q: q['graph']['nodes'].append({'id': 'evil', 'kind': 'source'}),
