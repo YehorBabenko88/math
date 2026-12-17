@@ -15,7 +15,8 @@ from math_resource_budget import BudgetCounter, BudgetExceeded, BudgetLimits
 # Pinned C source ffe9ebb0: 3 dimensions, 2 vectors, root upper bound.
 PAIR_OPS = 12 * 8192 + 64 * 16384
 PAIR_READ = 3 * 2 * 8
-PAIR_WRITE = 3 * 16
+PAIR_WRITE = 3 * 16  # conservative preflight ceiling
+PAIR_WRITE_ACTUAL = 3 * 8  # one logical 8-byte write per coordinate
 PAIR_SCRATCH = (12 + 16) * 4096
 PAIR_OUTPUT = 8
 PAIR_AXES = (PAIR_OPS, PAIR_READ, PAIR_WRITE, PAIR_SCRATCH, PAIR_OUTPUT)
@@ -51,7 +52,10 @@ def test_exact_primitive_bound_and_released_scratch():
     assert not s['failed'] and s['live_bytes'] == 0
     assert s['peak_bytes'] == PAIR_SCRATCH
     assert s['read_bytes'] == PAIR_READ and s['output_bytes'] == 8
-    assert s['ops'] <= PAIR_OPS and s['write_bytes'] <= PAIR_WRITE
+    assert s['ops'] <= PAIR_OPS
+    assert s['write_bytes'] == PAIR_WRITE_ACTUAL
+    # Fixed nonzero 3-4-5 fixture: 63 root steps plus midpoint comparison.
+    assert s['by_kind']['comparison'] == 64 * 16384
     assert sum(s['by_kind'].values()) == s['ops']
 
 
@@ -78,6 +82,7 @@ def test_shared_counter_for_21_distinct_pairs():
         assert checked_distance(points[i], points[j], budget=counter) == float(j-i)
     s = counter.snapshot()
     assert s['read_bytes'] == pairs * PAIR_READ
+    assert s['write_bytes'] == pairs * PAIR_WRITE_ACTUAL
     assert s['output_bytes'] == pairs * PAIR_OUTPUT
     assert s['live_bytes'] == 0 and s['peak_bytes'] == PAIR_SCRATCH
     assert s['ops'] <= axes[0] and not s['failed']
