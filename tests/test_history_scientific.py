@@ -3,6 +3,9 @@ import copy
 import importlib.metadata
 import importlib.util
 import json
+import io
+import time
+from types import SimpleNamespace
 import os
 import pathlib
 import shutil
@@ -131,13 +134,56 @@ class JointContract(unittest.TestCase):
 
     def test_inherited_node_preload_cannot_replace_engine(self):
         q = joint_request()
-        baseline = run(q)
+        def measured(label, **kwargs):
+            start = time.perf_counter()
+            try:
+                result = run(q, **kwargs)
+            except subprocess.TimeoutExpired:
+                print(f"JOINT_TIMING platform={sys.platform} case={label} outer_timeout elapsed_s={time.perf_counter()-start:.6f}", flush=True)
+                raise
+            print(f"JOINT_TIMING platform={sys.platform} case={label} rc={result.returncode} elapsed_s={time.perf_counter()-start:.6f}", flush=True)
+            return result
+        baseline = measured("baseline")
         self.assertEqual(baseline.returncode, 0, baseline.stderr.decode())
         with tempfile.TemporaryDirectory() as directory:
             missing = pathlib.Path(directory) / "missing-preload.cjs"
-            actual = run(q, env={**os.environ, "NODE_OPTIONS": f'--require "{missing}"'})
+            actual = measured("preload_negative", env={**os.environ, "NODE_OPTIONS": f'--require "{missing}"'})
         self.assertEqual(actual.returncode, 0, actual.stderr.decode())
         self.assertEqual(actual.stdout, baseline.stdout)
+
+    def test_joint_timeout_is_typed_and_does_not_leak_child_output(self):
+        import history_scientific_worker as worker
+
+        q = joint_request()
+        for case, effect, expected_code, expected_error in [
+            ("timeout", subprocess.TimeoutExpired(["private-command"], 8,
+                output=b"private partial stdout", stderr=b"private child stderr"),
+             2, "JOINT_SCIENTIFIC_TIMEOUT"),
+            ("engine_rejection", subprocess.CompletedProcess(["private-command"], 1,
+                stdout=b"private partial stdout", stderr=b"private child stderr"),
+             1, "JOINT_REQUEST_REJECTED"),
+            ("os_error", OSError("private path"), 1, "JOINT_REQUEST_REJECTED"),
+        ]:
+            with self.subTest(case=case):
+                inp = SimpleNamespace(buffer=io.BytesIO(json.dumps(q).encode()))
+                out = SimpleNamespace(buffer=io.BytesIO())
+                err = io.StringIO()
+                with patch.object(sys, "stdin", inp), patch.object(sys, "stdout", out), \
+                     patch.object(sys, "stderr", err), patch.object(sys, "argv", ["worker", sys.executable]), \
+                     patch.dict(os.environ, {"NODE_OPTIONS": "private-preload", "NODE_PATH": "private-path"}), \
+                     patch.object(worker.subprocess, "run") as child:
+                    if isinstance(effect, Exception):
+                        child.side_effect = effect
+                    else:
+                        child.return_value = effect
+                    code = worker.main()
+                self.assertEqual(code, expected_code)
+                self.assertEqual(out.buffer.getvalue(), b"")
+                self.assertEqual(err.getvalue(), expected_error + "\n")
+                child.assert_called_once()
+                self.assertEqual(child.call_args.kwargs["timeout"], 8)
+                self.assertFalse({"NODE_OPTIONS", "NODE_PATH"} &
+                                 {key.upper() for key in child.call_args.kwargs["env"]})
 
     def test_injected_source_stale_incomplete_future_train_and_model_reject(self):
         changes = [lambda q: q['graph']['nodes'].append({'id': 'evil', 'kind': 'source'}),

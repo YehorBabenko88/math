@@ -96,6 +96,11 @@ def main():
             raise ValueError('INPUT_LIMIT')
         result = evaluate_joint(json.loads(raw), sys.argv[1])
         sys.stdout.buffer.write(canonical(result))
+    except subprocess.TimeoutExpired:
+        # Distinguish an exhausted execution budget from invalid input or engine refusal.
+        # No partial result or child diagnostics cross the stdio boundary.
+        sys.stderr.write('JOINT_SCIENTIFIC_TIMEOUT\n')
+        return 2
     except (ValueError, TypeError, KeyError, OSError, OverflowError, subprocess.SubprocessError):
         sys.stderr.write('JOINT_REQUEST_REJECTED\n')
         return 1
