@@ -75,3 +75,65 @@ def test_only_needed_log_windows(monkeypatch):
     actual = stage._backbone_tail(prices, window=4, max_points=7)
     assert _bits(actual) == _bits(_historical_reference(prices, 4)[-7:])
     assert logs == list(prices[-11:])
+
+
+def _reference_digest(symbol, timeframe, times, closes):
+    import hashlib
+    import json
+    raw = json.dumps({"symbol": symbol, "timeframe": timeframe,
+                      "timestamps": times, "closes": closes},
+                     separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def test_full_history_identity_includes_unselected_prefix():
+    prices = tuple(100. + i for i in range(64))
+    times = tuple(range(64))
+    changed = (999.,) + prices[1:]
+    for symbol, timeframe in (("BTCUSDT", "1m"), ('БТК"\\雪', 'μ\n😀')):
+        a = stage._full_history_digest(symbol, timeframe, times, prices)
+        b = stage._full_history_digest(symbol, timeframe, times, changed)
+        assert a == _reference_digest(symbol, timeframe, times, prices)
+        assert b == _reference_digest(symbol, timeframe, times, changed)
+        assert a != b
+    assert _bits(stage._backbone_tail(prices, window=4, max_points=7)) == _bits(
+        stage._backbone_tail(changed, window=4, max_points=7))
+
+
+def test_full_history_identity_binary64_and_escaping():
+    prices = (1e-300, 1e300, math.nextafter(1., 2.), math.nextafter(0., 1.), 1.)
+    times = (0, 1, 2, 2**53, 2**63 + 1)
+    symbol, timeframe = 'X"\\\x00😀', 'µ\n'
+    assert stage._full_history_digest(symbol, timeframe, times, prices) == _reference_digest(
+        symbol, timeframe, times, prices)
+
+
+@pytest.mark.parametrize('bad', [True, '1', 1.25, -1, 0, 2])
+def test_strict_clock_refused_before_hash(bad, monkeypatch):
+    def no_hash():
+        pytest.fail('must refuse before creating digest')
+    monkeypatch.setattr(stage, 'sha256', no_hash)
+    with pytest.raises(ValueError):
+        stage._full_history_digest('BTCUSDT', '1m', (0, bad, 2, 3), (1., 2., 3., 4.))
+
+
+def test_full_history_digest_streams_without_changing_bytes(monkeypatch):
+    import hashlib
+    import json
+    times = tuple(range(4096))
+    prices = tuple(100. + i for i in times)
+    raw = json.dumps({"symbol": "BTCUSDT", "timeframe": "1m", "timestamps": times,
+                      "closes": prices}, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    chunks = []
+    class Probe:
+        def __init__(self):
+            self.hash = hashlib.sha256()
+        def update(self, part):
+            chunks.append(len(part))
+            self.hash.update(part)
+        def hexdigest(self):
+            return self.hash.hexdigest()
+    monkeypatch.setattr(stage, 'sha256', Probe)
+    assert stage._full_history_digest('BTCUSDT', '1m', times, prices) == hashlib.sha256(raw).hexdigest()
+    assert sum(chunks) == len(raw)
+    assert len(chunks) > 4096 and max(chunks) < 100
