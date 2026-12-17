@@ -26,6 +26,18 @@ class LearningReplayEngine:
                 raise ValueError(f"missing decision trace for replay: {e.decision_id}")
             validated[e.sequence]=dict(validated_attribution_pairs(e.attribution,e.regime))
             seen=e.sequence
+        # Validate derived values in sequence on one detached cumulative state.
+        # No store, claim, health or live checkpoint mutation during preflight.
+        if future:
+            decision,memory,credit=copy.deepcopy((org.decision_memory,org.timescale_memory,org.credit_assigner))
+            applied_keys=set(org.applied_learning_events)
+            for e in future:
+                key=f"{e.decision_id}:{e.horizon}"
+                if key in applied_keys:continue
+                outcome=ObservedOutcome(e.decision_id,e.horizon,e.utility,e.timestamp_ms)
+                org._stage_learning_inputs(outcome,validated[e.sequence],e.regime,e.counterfactuals,
+                                           decision,memory,credit,advance_credit=True)
+                applied_keys.add(key)
         seen=start
         for e in ordered:
             if e.sequence<=org.last_applied_learning_sequence:

@@ -144,14 +144,10 @@ class ScientificOrganismController:
     def remember_decision(self,trace:DecisionTrace):
         self.decision_memory.remember(trace)
 
-    def learn_decision(self,outcome:ObservedOutcome,channel_attribution:Mapping[str,float],*,
-                       regime:str,counterfactuals:Sequence[CounterfactualEstimate]=(),
-                       learning_store=None,event_id:str|None=None):
-        event_key=f"{outcome.decision_id}:{outcome.horizon}"
-        if event_key in self.applied_learning_events:
-            return {}
-        # Validate all inputs and derived scores on detached state before the
-        # durable claim or any mutation of the live organism.
+    @staticmethod
+    def _stage_learning_inputs(outcome,channel_attribution,regime,counterfactuals,
+                               decision_memory,timescale_memory,credit_assigner,*,advance_credit=False):
+        """Validate on detached memory; advance credit only on a detached batch."""
         if type(regime) is not str or any(type(k) is not str for k in channel_attribution):
             raise ValueError("invalid learning identity")
         attrs={}
@@ -163,21 +159,33 @@ class ScientificOrganismController:
             if not math.isfinite(a):
                 raise ValueError("non-finite attribution")
             attrs[key]=a
-        counterfactuals=tuple(counterfactuals)
-        staged=copy.deepcopy(self.decision_memory)
-        staged.observe(outcome)
-        for cf in counterfactuals:
-            staged.estimate(cf)
-        signal=staged.learning_signal(outcome.decision_id,outcome.horizon)
-        memory=copy.deepcopy(self.timescale_memory)
+        decision_memory.observe(outcome)
+        for cf in counterfactuals:decision_memory.estimate(cf)
+        signal=decision_memory.learning_signal(outcome.decision_id,outcome.horizon)
         for key,a in attrs.items():
             raw=signal.realized_utility*a
             if not math.isfinite(raw):
                 raise ValueError("non-finite learning score")
-            self.credit_assigner.preview(key,signal,a)
-            memory.add(key,raw,regime)
-            memory.consolidation_candidate(key,regime)
-        channel_attribution=attrs
+            if advance_credit:
+                credit_assigner.add(key,signal,a)
+            else:
+                credit_assigner.preview(key,signal,a)
+            timescale_memory.add(key,raw,regime)
+            timescale_memory.consolidation_candidate(key,regime)
+        return attrs
+
+    def learn_decision(self,outcome:ObservedOutcome,channel_attribution:Mapping[str,float],*,
+                       regime:str,counterfactuals:Sequence[CounterfactualEstimate]=(),
+                       learning_store=None,event_id:str|None=None):
+        event_key=f"{outcome.decision_id}:{outcome.horizon}"
+        if event_key in self.applied_learning_events:
+            return {}
+        # Validate inputs and derived scores before claim or live mutation.
+        counterfactuals=tuple(counterfactuals)
+        channel_attribution=self._stage_learning_inputs(
+            outcome,channel_attribution,regime,counterfactuals,
+            copy.deepcopy(self.decision_memory),copy.deepcopy(self.timescale_memory),
+            self.credit_assigner)
         durable_id=event_id or event_key
         if learning_store is not None and not learning_store.claim_learning_event(
                 durable_id,outcome.decision_id,outcome.horizon,
