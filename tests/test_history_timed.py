@@ -4,7 +4,11 @@ import json
 from pathlib import Path
 import sys
 import unittest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'python'))
+try:
+    import history_contract  # installed math-sdk (CI runs python -I) or PYTHONPATH
+except ImportError:
+    # Source fallback only: never shadow an installed distribution's metadata.
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'python'))
 from history_contract import evaluate_timed_request
 from history_worker import evaluate
 

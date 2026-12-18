@@ -12,10 +12,29 @@ from typing import Mapping
 
 from history_statistics import paired_observation_bootstrap, block_observation_bootstrap
 
-from market_profile_math import (price_bucket, volume_profile_poc, executed_volume_delta,
+from market_math import (price_bucket, volume_profile_poc, executed_volume_delta,
                                  wall_notional, untouched_decimal_levels, untouched_timeframe_levels,
                                  tape_velocity_metrics, flow_window_metrics, wall_turnover_ratios,
-                                 orderflow_volume_metrics, aggregate_orderflow, aggregate_orderflow_stream)
+                                 orderflow_volume_metrics, aggregate_orderflow, aggregate_orderflow_stream,
+                                 exact_sum, minute_volume_update, footprint_cell_update,
+                                 tick_distance, within_tick_distance, book_summary_metrics,
+                                 historical_aggregate_integrity, decimal_epoch_units,
+                                 adverse_execution_price, paper_position_size, paper_entry_fee,
+                                 paper_stop_price, paper_entry_side, paper_fill_metrics, candle_ohlcv_valid,
+                                 paper_scale_value, paper_size_multiplier, paper_net_pnl, paper_equity_update,
+                                 paper_quote_metrics, paper_account_balances, paper_reservation_metrics,
+                                 book_tape_research_metrics, paper_input_numeric_integrity, paper_quote_book_valid, paper_quote_funding_valid, rank_volatile_symbols, exact_scaled_integer, history_window_ms, query_minute_grid_ms, candle_ohlcv_turnover_valid, percent_to_fraction, finite_nonnegative_number_valid, causal_volatility_metrics)
+
+# Direct pure SDK functions only; this does not expose strategy/execution RPCs.
+CAUSAL_PAPER_NUMERIC_CAPABILITIES = frozenset({
+    'paper_quote_metrics', 'paper_account_balances', 'paper_reservation_metrics',
+    'book_tape_research_metrics', 'paper_input_numeric_integrity', 'paper_quote_book_valid', 'paper_quote_funding_valid'})
+
+MARKET_RANKING_NUMERIC_CAPABILITIES = frozenset({'rank_volatile_symbols'})
+
+EXACT_NUMERIC_CONVERSION_CAPABILITIES = frozenset({'exact_scaled_integer'})
+
+HISTORY_WINDOW_NUMERIC_CAPABILITIES = frozenset({'history_window_ms'})
 
 STREAM_ABI = "math.market.orderflow.stream.v1"
 TIMEFRAME_LEVELS_ABI = "math.market.levels.binary64.v1"
@@ -97,7 +116,7 @@ def _compute(item):
         observed = None if args["observed_price"] is None else _decimal(args["observed_price"])
         result = tape_velocity_metrics(decoded, _decimal(args["level_price"]),
                    _decimal(args["tick_size"]), args["window_ms"],
-                   _decimal(args["proximity_ticks"]), args["now_ms"], observed_price=observed)
+                   _decimal(args["proximity_ticks"]), args["now_ms"], observed_price=observed, ratio_precision=96)
         return {"trades_per_second":str(result[0]),"notional_per_second":str(result[1]),
                 "buy_notional":str(result[2]),"sell_notional":str(result[3]),
                 "distance_ticks":None if result[4] is None else str(result[4])}
@@ -110,7 +129,7 @@ def _compute(item):
         for event in events:
             _record(event, {"timestamp_ms", "notional", "side"})
             decoded.append((event["timestamp_ms"], _decimal(event["notional"]), event["side"]))
-        result = flow_window_metrics(decoded, args["now_ms"], args["window_seconds"])
+        result = flow_window_metrics(decoded, args["now_ms"], args["window_seconds"], ratio_precision=96)
         return {key: str(value) if isinstance(value, Decimal) else value
                 for key,value in result.items()}
     if operation == "aggregate_orderflow":
@@ -149,11 +168,14 @@ def _compute(item):
         if not isinstance(amounts, dict) or set(amounts) != {"60", "300", "3600"}:
             raise ValueError("INVALID_TURNOVERS")
         result = wall_turnover_ratios(_decimal(args["price"]), _decimal(args["size"]),
-                   {int(window):_decimal(amount) for window,amount in amounts.items()})
+                   {int(window):_decimal(amount) for window,amount in amounts.items()}, ratio_precision=96)
         return {"wall_usd":str(result["wall_usd"]),
                 "ratios":{str(window):str(value) for window,value in result["ratios"].items()},
                 "observed_turnover":{str(window):str(value)
                                      for window,value in result["observed_turnover"].items()}}
+    # A newly advertised operation must never inherit the POC handler.
+    if operation != "volume_profile_poc":
+        raise ValueError("UNKNOWN_OPERATION")
     _record(args, {"profile", "close"})
     if not isinstance(args["profile"], list) or len(args["profile"]) > 2048:
         raise ValueError("INVALID_PROFILE")
@@ -336,3 +358,12 @@ def compute_observation_bootstrap(request: Mapping) -> dict:
         "execution_authority": False,
         "trading_authorized": False,
     }
+
+QUERY_NUMERIC_CAPABILITIES = frozenset({'query_minute_grid_ms','candle_ohlcv_turnover_valid'})
+
+PERCENT_NUMERIC_CAPABILITIES = frozenset({'percent_to_fraction'})
+
+SCALAR_NUMERIC_CAPABILITIES = frozenset({'finite_nonnegative_number_valid'})
+
+VOLATILITY_NUMERIC_CAPABILITIES = frozenset({'causal_volatility_metrics'})
+VOLATILITY_ABI = "math.market.volatility.binary64.v2"

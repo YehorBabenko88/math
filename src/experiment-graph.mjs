@@ -36,11 +36,12 @@ export function createExperimentGraph({adapters=[]}={}){
   listAdapters(){return [...catalog.values()].map(({id,inputs,output,description})=>({id,inputs,output,description}))}
  };
 }
+function finiteScientificOutput(value){if(!Number.isFinite(value))throw Error('Nonfinite scientific graph output');return value;}
 export function createScientificExperimentGraph(){
  return createExperimentGraph({adapters:[
-  {id:'series-difference',inputs:['time-series','time-series'],output:'comparison-series',description:'Pointwise difference of aligned observations',run:([a,b])=>{if(!Array.isArray(a)||!Array.isArray(b)||a.length!==b.length||a.some(v=>!Number.isFinite(v))||b.some(v=>!Number.isFinite(v)))throw Error('Series must be finite and index-aligned');return a.map((v,i)=>v-b[i])}},
-  {id:'series-average',inputs:['time-series','time-series'],output:'time-series',description:'Arithmetic mean of index-aligned observations (same units required)',run:([a,b],p)=>{if(p.unitsA!==p.unitsB||typeof p.unitsA!=='string'||!p.unitsA)throw Error('Matching units must be declared');if(!Array.isArray(a)||!Array.isArray(b)||a.length!==b.length||a.some(v=>!Number.isFinite(v))||b.some(v=>!Number.isFinite(v)))throw Error('Series must be finite and aligned');return a.map((v,i)=>(v+b[i])/2)}},
-  {id:'comparison-energy',inputs:['comparison-series'],output:'scalar',description:'Mean squared difference of aligned observations',run:([a])=>{if(!Array.isArray(a)||a.length===0||a.some(v=>!Number.isFinite(v)))throw Error('Invalid comparison series');return a.reduce((s,v)=>s+v*v,0)/a.length}}
+  {id:'series-difference',inputs:['time-series','time-series'],output:'comparison-series',description:'Pointwise difference of aligned observations',run:([a,b])=>{if(!Array.isArray(a)||!Array.isArray(b)||a.length!==b.length||a.some(v=>!Number.isFinite(v))||b.some(v=>!Number.isFinite(v)))throw Error('Series must be finite and index-aligned');return a.map((v,i)=>finiteScientificOutput(v-b[i]))}},
+  {id:'series-average',inputs:['time-series','time-series'],output:'time-series',description:'Arithmetic mean of index-aligned observations (same units required)',run:([a,b],p)=>{if(p.unitsA!==p.unitsB||typeof p.unitsA!=='string'||!p.unitsA)throw Error('Matching units must be declared');if(!Array.isArray(a)||!Array.isArray(b)||a.length!==b.length||a.some(v=>!Number.isFinite(v))||b.some(v=>!Number.isFinite(v)))throw Error('Series must be finite and aligned');return a.map((v,i)=>finiteScientificOutput((v+b[i])/2))}},
+  {id:'comparison-energy',inputs:['comparison-series'],output:'scalar',description:'Mean squared difference of aligned observations',run:([a])=>{if(!Array.isArray(a)||a.length===0||a.some(v=>!Number.isFinite(v)))throw Error('Invalid comparison series');return finiteScientificOutput(a.reduce((s,v)=>finiteScientificOutput(s+v*v),0)/a.length)}}
  ]});
 }
 

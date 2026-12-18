@@ -5,7 +5,10 @@ import unittest
 
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+try:
+    import history_statistics
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 from history_statistics import paired_observation_bootstrap, block_observation_bootstrap
 
 

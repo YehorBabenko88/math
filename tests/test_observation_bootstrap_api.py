@@ -4,13 +4,16 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
+if importlib.util.find_spec("market_compute_api") is None:
+    # Source fallback only; installed CI must keep the wheel and RECORD visible.
+    sys.path.insert(0, str(ROOT / "python"))
 from market_compute_api import (
     OBSERVATION_BOOTSTRAP_REQUEST, OBSERVATION_BOOTSTRAP_RESULT,
     compute_observation_bootstrap,

@@ -1,5 +1,4 @@
-reference-grid
-reference-meta
-reference-terminan
+node_modules/
+test-results/
 __pycache__/
 *.egg-info/

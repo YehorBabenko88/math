@@ -1,19 +1,36 @@
-"""Bounded joint historical v1.1 / scientific v2.1 worker from one source tree.
+"""Bounded joint historical v1.1 / scientific v2.1 worker using the single Math-owned Node bundle.
 
 Argument 1 is the operator-pinned Node executable, never an input JSON command.
-The caller must independently admit the Grid envelope and pin this entire source.
+The caller must independently admit the Grid envelope and pin the installed Math artifact and Node executable.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 
 # -I excludes the script directory; import only this committed sibling directory.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __spec__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from history_contract import evaluate_timed_request, digest
 from history_worker import canonical
 
 LIMIT = 2 * 1024 * 1024
+
+
+def _runner():
+    # The wheel installs the exact canonical source files as data, preserving
+    # their relative imports. Only explicit source-script invocation may use
+    # the checkout; installed module invocation must not fall back to it.
+    if __spec__ is None:
+        root = Path(__file__).resolve().parents[1]
+    else:
+        root = Path(sysconfig.get_path("data")) / "share" / "math-sdk"
+    runner = root / "scripts" / "history" / "scientific-stdio.mjs"
+    if not runner.is_file():
+        raise ValueError("SCIENTIFIC_BUNDLE_UNAVAILABLE")
+    return runner
 
 
 def evaluate_joint(q, node):
@@ -43,12 +60,24 @@ def evaluate_joint(q, node):
     raw = canonical(graph)
     if len(raw) > 262144:
         raise ValueError('GRAPH_LIMIT')
-    runner = Path(__file__).resolve().parents[1] / 'scripts/history/scientific-stdio.mjs'
-    p = subprocess.run([node, '--max-old-space-size=128', str(runner)], input=raw,
-                       capture_output=True, timeout=8)
+    executable = Path(node)
+    if not executable.is_absolute() or not executable.is_file():
+        raise ValueError("SCIENTIFIC_NODE_UNAVAILABLE")
+    runner = _runner()
+    # Do not let inherited Node preload configuration change the pinned engine.
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
+    p = subprocess.run([str(executable), '--max-old-space-size=128', str(runner)], input=raw,
+                       capture_output=True, timeout=8, cwd=runner.parent, env=env)
     if p.returncode or len(p.stdout) > LIMIT:
         raise ValueError('SCIENTIFIC_FAILED')
     scientific = json.loads(p.stdout)
+    if (type(scientific) is not dict
+            or scientific.get("schema") != "math.scientific.result.v2"
+            or scientific.get("status") != "RESEARCH_ONLY"
+            or any(scientific.get(k) is not False for k in
+                   ("execution_authority", "training_authorized", "trading_authorized"))):
+        raise ValueError("SCIENTIFIC_RESULT_REFUSED")
     result = {'schema': 'math.history.scientific.result.v1', 'api_revision': 'history-1.1+scientific-2.1',
               'request_digest': digest(q), 'history': history, 'scientific': scientific,
               'provenance': {k: h[k] for k in ('dataset_id', 'dataset_fingerprint', 'source',
@@ -67,6 +96,11 @@ def main():
             raise ValueError('INPUT_LIMIT')
         result = evaluate_joint(json.loads(raw), sys.argv[1])
         sys.stdout.buffer.write(canonical(result))
+    except subprocess.TimeoutExpired:
+        # Distinguish an exhausted execution budget from invalid input or engine refusal.
+        # No partial result or child diagnostics cross the stdio boundary.
+        sys.stderr.write('JOINT_SCIENTIFIC_TIMEOUT\n')
+        return 2
     except (ValueError, TypeError, KeyError, OSError, OverflowError, subprocess.SubprocessError):
         sys.stderr.write('JOINT_REQUEST_REJECTED\n')
         return 1

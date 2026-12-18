@@ -7,12 +7,64 @@ from math import sqrt
 from statistics import mean
 
 def acf(values,max_lag=20):
-    x=[float(v) for v in values]
-    if len(x)<3:return []
-    m=mean(x); den=sum((v-m)**2 for v in x)
-    if den<=1e-18:return [1.0]+[0.0]*min(max_lag,len(x)-1)
-    return [1.0]+[sum((x[t]-m)*(x[t-h]-m) for t in range(h,len(x)))/den
-                 for h in range(1,min(int(max_lag),len(x)-1)+1)]
+    """Normalized, full-support centered ACF of represented binary64 samples.
+
+    Preserve the legacy empty/constant conventions and lag denominator. Refuse
+    nonfinite input, nonzero projection underflow, or distinct inputs that
+    collapse onto the same binary64 value. Exact dyadic centering avoids an
+    absolute variance cutoff and intermediate floating overflow/underflow.
+    """
+    from decimal import Decimal, InvalidOperation
+    from math import isfinite
+    from numbers import Real
+
+    x=[]
+    originals={}
+    for value in values:
+        try:
+            number=float(value)
+            if isinstance(value, (str, bytes, bytearray)):
+                text=value if isinstance(value, str) else value.decode('ascii')
+                original=Decimal(text)
+            elif isinstance(value, (Real, Decimal)):
+                original=value
+            else:
+                raise ValueError('ACF_REAL_INPUT_REQUIRED')
+        except (TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+            raise ValueError('ACF_FINITE_BINARY64_REQUIRED') from exc
+        if not isfinite(number):
+            raise ValueError('ACF_FINITE_BINARY64_REQUIRED')
+        if number==0.0 and original!=0:
+            raise ValueError('ACF_PROJECTION_UNDERFLOW')
+        if number in originals and original!=originals[number]:
+            raise ValueError('ACF_PROJECTION_COLLISION')
+        originals[number]=original
+        x.append(number)
+    n=len(x)
+    if n<3:return []
+    try:
+        lag_count=max(0,min(int(max_lag),n-1))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('ACF_INVALID_LAG') from exc
+    if len(originals)==1:return [1.0]+[0.0]*lag_count
+
+    # Every finite binary64 is an exact dyadic rational. Use the largest
+    # denominator to put all samples on one integer grid; n*z-sum(z) is
+    # exactly proportional to the centered sample, with no rounded mean.
+    ratios=[v.as_integer_ratio() for v in x]
+    common=max(d for _,d in ratios)
+    scaled=[p*(common//d) for p,d in ratios]
+    total=sum(scaled)
+    centered=[n*v-total for v in scaled]
+    denominator=sum(v*v for v in centered)
+    result=[1.0]
+    for lag in range(1,lag_count+1):
+        numerator=sum(centered[i]*centered[i-lag] for i in range(lag,n))
+        coefficient=numerator/denominator
+        if numerator and coefficient==0.0:
+            raise ValueError('ACF_RESULT_UNDERFLOW')
+        result.append(coefficient)
+    return result
 
 def difference(values,order=1):
     x=[float(v) for v in values]
@@ -27,12 +79,26 @@ def rolling_volatility(returns,window=30):
     return out
 
 def distributed_lag_correlations(cause,effect,max_lag=20):
-    """Exploratory lead/lag map. Correlation is not causality."""
-    x=[float(v) for v in cause];y=[float(v) for v in effect];n=min(len(x),len(y));out=[]
-    for lag in range(0,min(int(max_lag),n-3)+1):
+    """Exploratory lead/lag map using canonical exact Pearson (C19 REVIEW).
+
+    Undefined or unrepresentable coefficients refuse the entire map; never
+    publish a false zero. The caller owns equal-support/causal admission and
+    must prepay the canonical Pearson work for every lag before invocation.
+    """
+    if type(max_lag) is not int or max_lag < 0:
+        raise ValueError('DISTRIBUTED_LAG_INVALID_MAX_LAG')
+    from hashlib import sha256
+    from history_pearson import pearson_aligned_v1
+    policy_ref=sha256(b'math.universe.distributed_lag.binary64.pearson.C19.review.v1').hexdigest()
+    x=list(cause);y=list(effect);n=len(x);out=[]
+    if n!=len(y):raise ValueError('DISTRIBUTED_LAG_EQUAL_SUPPORT_REQUIRED')
+    if n < 3:raise ValueError('DISTRIBUTED_LAG_INSUFFICIENT_OVERLAP')
+    for lag in range(0,min(max_lag,n-3)+1):
         a=x[:n-lag] if lag else x[:n];b=y[lag:n]
-        ma,mb=mean(a),mean(b);da=sum((v-ma)**2 for v in a);db=sum((v-mb)**2 for v in b)
-        corr=0.0 if da*db<=1e-18 else sum((u-ma)*(v-mb) for u,v in zip(a,b))/sqrt(da*db)
+        result=pearson_aligned_v1(a,b,min_overlap=3,numeric_policy_ref=policy_ref)
+        if result.status!='OK':
+            raise ValueError('DISTRIBUTED_LAG_'+result.reason_code)
+        corr=result.rho
         out.append({"lag":lag,"corr":corr})
     return out
 
