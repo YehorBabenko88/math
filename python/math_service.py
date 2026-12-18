@@ -7,7 +7,7 @@ Routes (all JSON; every route except health needs ``x-math-token``)::
   POST /math/v1/compute         market_compute_api.compute_batch request/result
   POST /math/v1/kernel          math.kernel.call.v1 -> math.kernel.result.v1
   POST /math/v1/paper/replay    math_paper.paper.replay_paper (terminan.paper.replay.v2)
-  POST /math/v1/paper/session   live paper sessions (create / events / close)
+  POST /math/v1/paper/session   live paper sessions (create / configure / events / close)
 
 ``/kernel`` calls one allowlisted pure kernel. Arguments and results use a
 small typed JSON codec so Decimal values and non-string map keys survive the
@@ -156,6 +156,7 @@ MAX_SESSIONS = 32
 SESSION_IDLE_SECONDS = 3600
 MAX_SESSION_EVENTS = 1000
 _PARAMETERS = {"notional", "threshold", "stop_pct", "fee_rate", "slippage_bps"}
+_RULES = {"threshold", "stop_pct", "fee_rate"}  # adjustable on a running session
 _SESSIONS = {}
 _SESSIONS_LOCK = threading.Lock()
 
@@ -220,6 +221,19 @@ def paper_session(request):
             return {"schema": SESSION_RESULT, "session_id": session_id, "closed": True,
                     "execution_authority": False, "trading_authorized": False}
         session["used"] = now
+    if action == "configure":
+        params = request.get("parameters")
+        if (set(request) != {"schema", "action", "session_id", "parameters"} or type(params) is not dict
+                or not params or not set(params) <= _RULES or any(type(v) is not str for v in params.values())):
+            raise ValueError("INVALID_SESSION_REQUEST")
+        values = {k: _text_decimal(v) for k, v in params.items()}
+        if any(v < 0 for v in values.values()) or values.get("fee_rate", Decimal(0)) >= 1:
+            raise ValueError("INVALID_PAPER_PARAMETERS")
+        with session["lock"]:
+            for key, value in values.items():
+                setattr(session["engine"], key, value)
+        return {"schema": SESSION_RESULT, "session_id": session_id, "configured": sorted(values),
+                "execution_authority": False, "trading_authorized": False}
     if (action != "events" or set(request) != {"schema", "action", "session_id", "enabled", "events"}
             or type(request["enabled"]) is not bool or type(request["events"]) is not list
             or len(request["events"]) > MAX_SESSION_EVENTS):
@@ -247,9 +261,9 @@ def paper_session(request):
                     fills.append(_fill(fill))
             else:
                 raise ValueError("INVALID_EVENT")
-        positions = len(engine.positions)
+        sides = {symbol: position.side for symbol, position in sorted(engine.positions.items())}
     return {"schema": SESSION_RESULT, "session_id": session_id, "enabled": request["enabled"],
-            "fills": fills, "open_positions": positions,
+            "fills": fills, "open_positions": len(sides), "position_sides": sides,
             "execution_authority": False, "trading_authorized": False}
 
 

@@ -162,13 +162,15 @@ class ServiceTests(unittest.TestCase):
                                         {**session, "action": "create", "parameters": {}})
             self.assertEqual(status, 200)
             sid = created["session_id"]
-            fills = []
+            fills, sides = [], []
             for event in events:  # one event per call, as the companion sends them
                 status, body = s.request("POST", "/math/v1/paper/session",
                                          {**session, "action": "events", "session_id": sid,
                                           "enabled": True, "events": [event]})
                 self.assertEqual(status, 200, body)
                 fills += body["fills"]
+                sides.append(body["position_sides"])
+            self.assertEqual(sides, [{}, {"BTCUSDT": "short"}, {}])
             self.assertEqual([(f["side"], f["entry"], f["exit"], f["reason"], f["net"]) for f in fills],
                              [(f.side, str(f.entry), str(f.exit), f.reason, str(f.net)) for f in expected])
             self.assertEqual(fills[0]["exit_time_ms"], start + 62000)
@@ -199,6 +201,18 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(s.request("POST", "/math/v1/paper/session",
                                            {**session, "action": "events", "session_id": sid,
                                             "enabled": True, "events": [event]})[0], 400, event)
+            for params in ({"notional": "5"}, {}, {"threshold": "-1"}, {"fee_rate": "1"},
+                           {"threshold": "NaN"}, {"stop_pct": 1}):
+                self.assertEqual(s.request("POST", "/math/v1/paper/session",
+                                           {**session, "action": "configure", "session_id": sid,
+                                            "parameters": params})[0], 400, params)
+            status, body = s.request("POST", "/math/v1/paper/session",
+                                     {**session, "action": "configure", "session_id": sid,
+                                      "parameters": {"threshold": "0.02", "fee_rate": "0.001"}})
+            self.assertEqual((status, body["configured"]), (200, ["fee_rate", "threshold"]))
+            with math_service._SESSIONS_LOCK:
+                engine = math_service._SESSIONS[sid]["engine"]
+            self.assertEqual((engine.threshold, engine.fee_rate), (D("0.02"), D("0.001")))
             with math_service._SESSIONS_LOCK:
                 math_service._SESSIONS.clear()
             for _ in range(math_service.MAX_SESSIONS):
