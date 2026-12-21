@@ -29,6 +29,7 @@ BANNED = ('sqlite3', 'psycopg', 'socket', 'requests', 'urllib.request', 'http.cl
 # work_schedule) import none of BANNED and therefore stay in pure scope.
 IO_MODULES = {
     'math_backtest/__main__.py': 'CLI: reads request/history files, writes the result file, runs the worker',
+    'math_backtest/provider.py': 'authenticated bounded HTTP adapter and isolated installed compute child',
     'math_backtest/service.py': 'wires the worker to SQLite/PostgreSQL state, result store and history files',
     'math_backtest/persistence/legacy_jobs.py': 'read-only copy of legacy PostgreSQL tables (SQL on a connection)',
     'math_backtest/persistence/postgres_state_store.py': 'PostgreSQL job/cluster state (psycopg)',
@@ -120,7 +121,7 @@ class PurityScopeTest(unittest.TestCase):
     def test_io_allowlist_is_confined_to_adapter_locations(self):
         for rel in IO_MODULES:
             self.assertTrue(rel.startswith(('math_backtest/persistence/', 'math_backtest/runtime/'))
-                            or rel in ('math_backtest/__main__.py', 'math_backtest/service.py',
+                            or rel in ('math_backtest/__main__.py', 'math_backtest/service.py', 'math_backtest/provider.py',
                                        'math_research/meta_profiles_ingest.py',
                                        'history_scientific_worker.py'), rel)
 
