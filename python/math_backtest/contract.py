@@ -81,7 +81,7 @@ JOB_SCHEMA = 'math.backtest.job.v1'
 RESULT_SCHEMA = 'math.backtest.result.v1'
 # Kept equal to ``[project].version`` in pyproject.toml (pinned by a test). A
 # constant, not installed metadata, so every node reports the same bytes.
-MATH_VERSION = '0.1.1.dev41'
+MATH_VERSION = '0.1.2'
 MAX_SAFE_INT = 2 ** 53 - 1
 MAX_SYMBOLS = 256
 # Candidate logical job ceilings reuse the existing individual upper bounds.
